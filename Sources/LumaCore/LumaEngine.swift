@@ -13,12 +13,15 @@ public enum BrightnessPipelineMode: String, Sendable {
 
 /// 亮度曲线与防黑屏保护计算
 public enum BrightnessCurve {
-    /// HDR 原生白点安全区间（0.08 ≈ 暗室可读，1.0 = 全亮）
-    public static let hdrMinDS: Double = 0.08
+    /// HDR 原生白点安全区间（0.14 留出暗室清晰余度，1.0 = 全亮，永不黑屏）
+    public static let hdrMinDS: Double = 0.14
     public static let hdrMaxDS: Double = 1.00
 
-    /// MacBook 内置屏防黑屏下限（0.0625 对应 macOS 最低一格可见背光，绝不熄屏黑屏）
-    public static let builtInSafeMin: Double = 0.0625
+    /// SDR 硬件背光安全下限（保留 5% 可见余度，避免最低档过暗）
+    public static let sdrSafeMinPercent: Double = 5.0
+
+    /// MacBook 内置屏防黑屏余度下限（0.10 = 10% 舒适暗室可见余度，远离 0% 黑屏线）
+    public static let builtInSafeMin: Double = 0.10
 
     public static func sliderToNativeHDR(_ slider: Double) -> Float {
         let s = max(0.0, min(1.0, slider))
@@ -32,18 +35,21 @@ public enum BrightnessCurve {
         return max(0.0, min(1.0, pow(norm, 1.0 / 0.92)))
     }
 
-    public static func sliderToHardwareDDC(_ slider: Double, perceptual: Bool = true) -> Int {
+    public static func sliderToHardwareDDC(_ slider: Double, perceptual: Bool = true, preventBlackout: Bool = true) -> Int {
         let s = max(0.0, min(1.0, slider))
         let curved = perceptual ? pow(s, 1.45) : s
-        return Int((curved * 100.0).rounded())
+        let minPct = preventBlackout ? sdrSafeMinPercent : 0.0
+        return Int((minPct + (100.0 - minPct) * curved).rounded())
     }
 
-    public static func hardwareDDCToSlider(_ ddc: Int, perceptual: Bool = true) -> Double {
-        let norm = max(0.0, min(1.0, Double(ddc) / 100.0))
+    public static func hardwareDDCToSlider(_ ddc: Int, perceptual: Bool = true, preventBlackout: Bool = true) -> Double {
+        let minPct = preventBlackout ? sdrSafeMinPercent : 0.0
+        let v = max(minPct, min(100.0, Double(ddc)))
+        let norm = (v - minPct) / (100.0 - minPct)
         return perceptual ? pow(norm, 1.0 / 1.45) : norm
     }
 
-    /// 笔记本屏幕防黑屏映射：滑块 0.0 仍输出 builtInSafeMin（默认 6.25%），绝不黑屏
+    /// 笔记本屏幕防黑屏映射：滑块到底 0.0 仍停在 builtInSafeMin (10%) 余度，绝不黑屏
     public static func sliderToBuiltIn(_ slider: Double, preventBlackout: Bool) -> Float {
         let s = max(0.0, min(1.0, slider))
         guard preventBlackout else { return Float(s) }
@@ -53,7 +59,7 @@ public enum BrightnessCurve {
     public static func builtInToSlider(_ raw: Float, preventBlackout: Bool) -> Double {
         let r = max(0.0, min(1.0, Double(raw)))
         guard preventBlackout else { return r }
-        if r <= builtInSafeMin { return 0.0 }
+        if r <= builtInSafeMin + 1e-5 { return 0.0 }
         return max(0.0, min(1.0, (r - builtInSafeMin) / (1.0 - builtInSafeMin)))
     }
 }
@@ -170,7 +176,7 @@ public final class LumaEngine: @unchecked Sendable {
             if clearGammaIfNeeded {
                 bridge.restoreCleanGamma()
             }
-            let hw = BrightnessCurve.sliderToHardwareDDC(clamped, perceptual: usePerceptualSDRCurve)
+            let hw = BrightnessCurve.sliderToHardwareDDC(clamped, perceptual: usePerceptualSDRCurve, preventBlackout: preventBuiltInBlackout)
             ddcWriter.submit(key: WriteKey(displayID: display.id, kind: 0), value: hw)
             return (.hardwareDDC, hw)
         }

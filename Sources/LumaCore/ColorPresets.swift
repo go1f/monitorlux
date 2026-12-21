@@ -28,9 +28,9 @@ public struct ColorModePreset: Identifiable, Equatable, Sendable {
             return [
                 ColorModePreset(
                     id: "titan-mac",
-                    shortTitle: "日常原彩",
+                    shortTitle: "原彩",
                     fullTitle: "日常原彩（MacView + P3）",
-                    description: "最接近 MacBook 屏幕观感，关闭分区光晕并解锁物理背光调暗",
+                    description: "接近 MacBook 观感，关闭分区光晕并解锁物理背光调暗",
                     macHDREnabled: false,
                     colorProfile: .displayP3,
                     suggestedSlider: 0.48,
@@ -42,9 +42,9 @@ public struct ColorModePreset: Identifiable, Equatable, Sendable {
                 ),
                 ColorModePreset(
                     id: "titan-srgb",
-                    shortTitle: "精准 sRGB",
-                    fullTitle: "精准 sRGB 校色",
-                    description: "色准 ΔE≈0.85，消除网页与文档过饱和，物理背光细腻调暗",
+                    shortTitle: "sRGB",
+                    fullTitle: "精准 sRGB",
+                    description: "色准 ΔE≈0.85，消除网页与文档过饱和",
                     macHDREnabled: false,
                     colorProfile: .sRGB,
                     suggestedSlider: 0.48,
@@ -57,8 +57,8 @@ public struct ColorModePreset: Identifiable, Equatable, Sendable {
                 ColorModePreset(
                     id: "titan-hdr",
                     shortTitle: "HDR",
-                    fullTitle: "HDR 原生通透",
-                    description: "2304 分区高动态范围 + Apple 原生白点调暗，选字框同步变暗不刺眼",
+                    fullTitle: "HDR 模式",
+                    description: "2304 分区高动态范围 + Apple 原生参考白点调暗，输入法不刺眼",
                     macHDREnabled: true,
                     colorProfile: .factory,
                     suggestedSlider: 0.62,

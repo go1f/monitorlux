@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindow: NSWindow?
     private let state = LumaState()
     private var outsideClickMonitor: Any?
+    private var localKeyMonitor: Any?
     private var reconfigDebounce: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -23,7 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: "LumaBar")
+            let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            button.image = NSImage(systemSymbolName: "sun.max", accessibilityDescription: "LumaBar")?.withSymbolConfiguration(cfg)
             button.image?.isTemplate = true
             button.action = #selector(togglePopover(_:))
             button.target = self
@@ -34,13 +36,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func setupPopover() {
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(
+        let hosting = NSHostingController(
             rootView: MenuBarPopoverView(
                 state: state,
                 onOpenSettings: { [weak self] in self?.openSettingsWindow() },
                 onQuit: { NSApp.terminate(nil) }
             )
         )
+        hosting.sizingOptions = .preferredContentSize
+        popover.contentViewController = hosting
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -51,27 +55,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             state.refreshDisplays(syncDDCIfStale: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
-            startOutsideClickMonitor()
+            startPopoverMonitors()
         }
     }
 
     private func closePopover() {
         popover.performClose(nil)
-        stopOutsideClickMonitor()
+        stopPopoverMonitors()
     }
 
-    private func startOutsideClickMonitor() {
-        stopOutsideClickMonitor()
+    private func startPopoverMonitors() {
+        stopPopoverMonitors()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.popover.isShown else { return }
             self.closePopover()
         }
+        // 让菜单底部的 ⌘, 和 ⌘Q 真正生效
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == .command {
+                if event.charactersIgnoringModifiers == "," {
+                    self.openSettingsWindow()
+                    return nil
+                } else if event.charactersIgnoringModifiers == "q" {
+                    NSApp.terminate(nil)
+                    return nil
+                }
+            }
+            return event
+        }
     }
 
-    private func stopOutsideClickMonitor() {
+    private func stopPopoverMonitors() {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
+        }
+        if let keyMon = localKeyMonitor {
+            NSEvent.removeMonitor(keyMon)
+            localKeyMonitor = nil
         }
     }
 
@@ -85,7 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 460),
+            contentRect: NSRect(x: 0, y: 0, width: 470, height: 420),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -142,5 +165,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         state.hotkeys.stop()
+        stopPopoverMonitors()
     }
 }

@@ -2,52 +2,30 @@
 
 专为 Apple Silicon macOS 打造的极简、仿原生外接显示器亮度与色彩控制菜单栏工具，针对 **Titan Army P275MV MAX（QD-MiniLED）** 与 **AOC U27U2DP Ultra（Nano IPS Black HDR400）** 深度特调。
 
-## 为什么做 LumaBar？
+## 亮点特性
 
-原版 MonitorControl 在外接 HDR 显示器与广色域屏幕上存在几个明显痛点：
-- **HDR 下滑块后半截失灵**：外接屏开 HDR 后硬件锁死 DDC 背光，原版软件把后半截滑块发给无效的 DDC，拉到一半就已最亮。
-- **HDR 软件压暗发灰、微信输入法选字框刺眼**：暴力缩放 Gamma LUT 会扭曲 PQ 灰阶，而输入法候选窗/光标不受其约束，显得异常突兀。
-- **SDR 下颜色错配**：广色域显示器若不同步切换硬件色彩模式、分区控光与 macOS ColorSync ICC，容易过饱和或双重缩限发灰。
-- **笔记本同步易黑屏**：拉到最低亮度时 MacBook 屏幕会彻底熄灭变黑。
+- **极致克制的仿原生控制中心菜单**：去掉冗余的音量滑条、重复 HDR 开关与独立内置屏条，仅保留通栏纯白亮度滑块、3 档色彩分段与清晰的 `设置… (⌘,)` / `退出 LumaBar (⌘Q)`。
+- **HDR 全程原生参考白点调暗**：直接调用 Apple Silicon 原生 `DisplayServices` / `IOMFBBrightnessLevel`，彻底解决外接屏 HDR 滑块后半截失灵、Gamma 压暗发灰及微信输入法选字框刺眼问题。
+- **智能外接屏音量键接管 + macOS 27 顶部胶囊 HUD**：默认开启。通过 CoreAudio 实时判断音频输出——输出到外接屏时自动接管键盘 `F10 / F11 / F12` 走硬件 DDC 调音量并弹出原生风格顶部胶囊进度条（替代系统灰色死横线）；切回 AirPods 或 MacBook 扬声器时自动归还系统原生控制。
+- **双屏默认同步 + 最低亮度硬余度防黑屏**：默认同步调节外接屏与 MacBook 亮度；最低亮度留出 10% 暗室可见余度，到底即停，绝不黑屏。
+- **零自定义快捷键记忆负担**：只接管最自然的系统键盘亮度键（`F1 / F2`）与音量键（`F10 / F11 / F12`）。
+- **双品牌专属驱动**：
+  - **Titan Army P275MV MAX**：原生打通 Mstar `[99]` 双寄存器 DDC/CI 协议，一键切换「原彩 / sRGB / HDR」。
+  - **AOC U27U2DP Ultra**：Nano IPS Black HDR400 标准 MCCS 驱动，一键切换「原彩 P3 / sRGB / HDR400」。
 
-## 核心特性
+## 安装
 
-- **仿 macOS 控制中心极简美学**：纯白圆润滑块、清晰分段模式选择、去除繁杂专业参数与转圈提示，底部提供一目了然的「退出 LumaBar」。
-- **HDR 全程原生参考白点调暗**：在 Apple Silicon 上直接通过 `DisplayServices` / `IOMFBBrightnessLevel` 调节真实参考白点（实时显示 nits），不破坏 Gamma 曲线，输入法选字框与全屏窗口均匀变暗，同时保留完整 HDR 高光。
-- **泰坦军团 P275MV MAX 专属私有协议**：原生打通 Mstar `[99]` 双寄存器 DDC/CI，一键在「日常原彩（MacView + Display P3 + 关分区光晕）」「精准 sRGB（ΔE≈0.85）」「HDR」之间无感切换，并在切换信号握手前后浮现柔和过渡提示。
-- **AOC U27U2DP Ultra（Nano IPS Black HDR400）专属支持**：多屏 `IOAVService` 精确配对，支持「原彩 P3」「精准 sRGB」「HDR400」一键联动与标准 MCCS 硬件背光/音量控制。
-- **免权限双屏亮度同步 + 防黑屏护栏**：开启「同步」后，即使不授予辅助功能权限，直接按 MacBook 键盘 F1 / F2 即可自动联动所有外接屏；笔记本最低亮度自动保留最低一格可见背光，绝不黑屏。
+前往 [GitHub Releases](https://github.com/go1f/lumabar/releases/latest) 下载 `LumaBar-v1.1.0-arm64.zip`，解压后将 `LumaBar.app` 拖入 `/Applications` 打开即可。
 
-## 安装与运行
+> 首次打开若遇到 macOS 未公证提示，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -cr /Applications/LumaBar.app`。  
+> 授予「辅助功能」权限后，即可彻底启用键盘亮度键硬防黑屏与外接屏音量键接管。
 
-前往 [GitHub Releases](https://github.com/go1f/lumabar/releases/latest) 下载 `LumaBar-v1.0.0-arm64.zip`，解压后将 `LumaBar.app` 拖入 `/Applications` 打开即可。
-
-或从源码构建（需要 macOS 14+ 与 Apple Silicon）：
+## 源码构建
 
 ```bash
-chmod +x scripts/build-release.sh
-./scripts/build-release.sh 1.0.0
+./scripts/build-release.sh 1.1.0
 open dist/LumaBar.app
 ```
-
-> 首次打开若遇到 macOS 未公证提示，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 `xattr -cr /Applications/LumaBar.app`。
-
-## 命令行工具 `luma-cli`
-
-```bash
-./dist/luma-cli status              # 查看所有在线显示器、驱动档、HDR/尼特、ICC 与 Gamma 状态
-./dist/luma-cli brightness 55       # 调节外接屏亮度（HDR 原生白点 / SDR 物理背光）
-./dist/luma-cli preset titan-mac    # 泰坦 P275MV MAX 一键切日常原彩
-./dist/luma-cli preset aoc-p3       # AOC U27U2DP Ultra 一键切原彩 P3
-./dist/luma-cli restore-gamma       # 清除残留软件 Gamma 压暗
-```
-
-## 快捷键
-
-- **免权限即可用**：开启「同步」后，直接按 MacBook 键盘 **F1 / F2** 自动同步所有外接屏亮度。
-- **外接键盘增强**（在「设置 → 前往授权」开启辅助功能权限后生效）：
-  - 媒体亮度键 / `⌃⌥↑` / `⌃⌥↓`：调节亮度（按住 `⇧` 进行 1/4 格精细微调）
-  - `⌃⌥H`：一键切换主外接屏 HDR
 
 ## License
 

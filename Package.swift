@@ -18,6 +18,7 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ColorSync"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("AppKit")
             ]
         ),
@@ -28,6 +29,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("Carbon")
             ]
         ),

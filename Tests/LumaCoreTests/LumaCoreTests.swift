@@ -36,13 +36,15 @@ struct LumaCoreTests {
         #expect(MonitorVCP.validateWrite(code: 0x22, value: 0x12, profile: .titanArmyP275MV) == nil)
     }
 
-    @Test("笔记本最低亮度防黑屏保护")
+    @Test("笔记本与外接屏最低亮度防黑屏余度保护")
     func builtInBlackoutPrevention() {
         let minVal = BrightnessCurve.sliderToBuiltIn(0.0, preventBlackout: true)
-        #expect(minVal >= 0.06)
+        #expect(minVal >= 0.099)
         #expect(BrightnessCurve.builtInToSlider(minVal, preventBlackout: true) == 0.0)
         #expect(BrightnessCurve.sliderToBuiltIn(1.0, preventBlackout: true) == 1.0)
         #expect(BrightnessCurve.sliderToBuiltIn(0.0, preventBlackout: false) == 0.0)
+        #expect(BrightnessCurve.sliderToHardwareDDC(0.0, preventBlackout: true) == 5)
+        #expect(BrightnessCurve.sliderToHardwareDDC(1.0, preventBlackout: true) == 100)
     }
 
     @Test("HDR 与 SDR 滑块全程有效且双向可逆")
@@ -53,8 +55,8 @@ struct LumaCoreTests {
             let back = BrightnessCurve.nativeHDRToSlider(ds)
             #expect(abs(back - s) < 0.01)
         }
-        #expect(BrightnessCurve.sliderToHardwareDDC(0.0) == 0)
-        #expect(BrightnessCurve.sliderToHardwareDDC(1.0) == 100)
+        #expect(BrightnessCurve.sliderToHardwareDDC(0.0, preventBlackout: false) == 0)
+        #expect(BrightnessCurve.sliderToHardwareDDC(1.0, preventBlackout: false) == 100)
     }
 
     @Test("泰坦与 AOC 均有完整的 3 档极简色彩模式")

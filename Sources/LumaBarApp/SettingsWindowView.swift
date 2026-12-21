@@ -1,152 +1,130 @@
 import SwiftUI
 import LumaCore
 
-/// 独立「设置与高级调节」窗口：把低频专业参数与快捷键配置收拢于此，保持主菜单栏极简清爽
+/// 原生 macOS 系统设置风格（Form .grouped）窗口：零孤字折行、零多余快捷键
 public struct SettingsWindowView: View {
     @ObservedObject var state: LumaState
 
     public var body: some View {
         VStack(spacing: 0) {
             Picker("", selection: $state.selectedSettingsTab) {
-                Text("通用与同步").tag(0)
-                Text("显示器高级调节").tag(1)
+                Text("通用").tag(0)
+                Text("高级").tag(1)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
+            .frame(width: 180)
+            .padding(.top, 12)
             .padding(.bottom, 10)
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if state.selectedSettingsTab == 0 {
-                        generalTab
-                    } else {
-                        advancedDisplayTab
-                    }
-                }
-                .padding(20)
+            if state.selectedSettingsTab == 0 {
+                generalForm
+            } else {
+                advancedForm
             }
         }
-        .frame(width: 500, height: 460)
+        .frame(width: 470, height: 420)
     }
 
-    // MARK: - Tab 0: 通用、防黑屏与快捷键
+    // MARK: - 通用设置（原生系统设置分组表单）
 
-    private var generalTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            GroupBox("多屏同步与防黑屏保护") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle("同步调节外接屏与 MacBook 内置屏亮度", isOn: $state.syncDisplays)
-                    Text("开启后，即使不授予辅助功能权限，直接按笔记本键盘 F1 / F2 亮度键也会自动同步外接显示器亮度。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-
-                    Divider()
-
-                    Toggle("防止 MacBook 内置屏最低亮度黑屏（保留最低可见背光）", isOn: $state.preventBuiltInBlackout)
-                    Toggle("SDR 物理背光采用暗光感知曲线（低亮度更细腻）", isOn: $state.usePerceptualSDRCurve)
-                }
-                .padding(8)
+    private var generalForm: some View {
+        Form {
+            Section("亮度与防黑屏") {
+                Toggle("同步外接屏与 MacBook 亮度", isOn: $state.syncDisplays)
+                Toggle("最低亮度保留可见余度，防止黑屏", isOn: $state.preventBuiltInBlackout)
             }
 
-            GroupBox("外接键盘快捷键（可选增强）") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Image(systemName: state.accessibilityGranted ? "checkmark.circle.fill" : "info.circle.fill")
-                            .foregroundStyle(state.accessibilityGranted ? .green : .secondary)
-                        Text(state.accessibilityGranted ? "辅助功能权限已开启，支持外接键盘快捷键" : "如需外接键盘快捷键（⌃⌥↑ / ⌃⌥↓ / ⌃⌥H），请授予辅助功能权限")
-                            .font(.system(size: 12))
-                        Spacer()
-                        if !state.accessibilityGranted {
-                            Button("前往授权") {
-                                state.requestAccessibilityPermission()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+            Section {
+                HStack {
+                    Label(
+                        state.accessibilityGranted ? "辅助功能权限已开启" : "需要辅助功能权限",
+                        systemImage: state.accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+                    )
+                    .foregroundStyle(state.accessibilityGranted ? .green : .orange)
+                    Spacer()
+                    if !state.accessibilityGranted {
+                        Button("前往授权") {
+                            state.requestAccessibilityPermission()
                         }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     }
-
-                    Toggle("接管亮度媒体键与 ⌃⌥↑ / ⌃⌥↓ 调亮（加 ⇧ 精细微调，⌃⌥H 切换 HDR）", isOn: $state.interceptBrightnessKeys)
-                    Toggle("接管音量媒体键控制外接屏扬声器", isOn: $state.interceptVolumeKeys)
                 }
-                .padding(8)
+
+                Toggle("接管键盘亮度键（F1 / F2）", isOn: $state.interceptBrightnessKeys)
+                Toggle("外接屏播音时自动接管音量键（F10 / F11 / F12）", isOn: $state.interceptVolumeKeys)
+            } header: {
+                Text("键盘接管")
+            } footer: {
+                Text("仅在音频输出到外接显示器时接管音量键，切回 MacBook 扬声器或耳机后自动归还系统原生控制。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
 
-            GroupBox("维护与兼容") {
+            Section("维护") {
                 HStack(spacing: 10) {
-                    Button("还原纯净 Gamma 曲线") {
+                    Button("还原纯净色彩曲线") {
                         state.restoreCleanGamma()
                     }
-                    Button("刷新显示器连接") {
+                    Button("刷新显示器") {
                         state.refreshDisplays(syncDDCIfStale: true)
                     }
                     if state.hasLegacyMonitorControl {
-                        Button("退出旧版 MonitorControl") {
+                        Button("退出旧版控屏软件") {
                             state.quitLegacyMonitorControlAndRestore()
                         }
-                        .tint(.orange)
                     }
-                    Spacer()
                 }
-                .padding(8)
             }
         }
+        .formStyle(.grouped)
     }
 
-    // MARK: - Tab 1: 显示器高级调节（按需使用）
+    // MARK: - 高级显示调节
 
-    private var advancedDisplayTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private var advancedForm: some View {
+        Form {
             if state.externalDisplays.isEmpty {
-                Text("当前未连接外接显示器")
-                    .foregroundStyle(.secondary)
+                Section {
+                    Text("当前未连接外接显示器")
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 if state.externalDisplays.count > 1 {
-                    Picker("选择显示器", selection: $state.selectedAdvancedDisplayID) {
-                        ForEach(state.externalDisplays) { d in
-                            Text(d.info.friendlyName).tag(d.id)
+                    Section {
+                        Picker("目标显示器", selection: $state.selectedAdvancedDisplayID) {
+                            ForEach(state.externalDisplays) { d in
+                                Text(d.info.friendlyName).tag(d.id)
+                            }
                         }
                     }
                 }
 
                 if let disp = state.externalDisplays.first(where: { $0.id == state.selectedAdvancedDisplayID }) ?? state.externalDisplays.first {
-                    GroupBox("\(disp.info.friendlyName) · \(disp.info.vendorProfile.displayTag)") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text("系统色彩配置 (ICC)").foregroundStyle(.secondary)
-                                Spacer()
-                                Picker("", selection: Binding(
-                                    get: { disp.info.currentProfileChoice },
-                                    set: { state.setColorProfile($0, for: disp.id) }
-                                )) {
-                                    ForEach(ColorProfileChoice.allCases) { p in
-                                        Text(p.displayName).tag(p)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 170)
+                    Section("\(disp.info.friendlyName) · \(disp.info.vendorProfile.displayTag)") {
+                        Picker("系统色彩配置", selection: Binding(
+                            get: { disp.info.currentProfileChoice },
+                            set: { state.setColorProfile($0, for: disp.id) }
+                        )) {
+                            ForEach(ColorProfileChoice.allCases) { p in
+                                Text(p.displayName).tag(p)
                             }
+                        }
 
-                            HStack {
-                                Text("视频输入源").foregroundStyle(.secondary)
-                                Spacer()
-                                Picker("", selection: Binding(
-                                    get: { disp.inputSource },
-                                    set: { state.setInputSource($0, for: disp.id) }
-                                )) {
-                                    ForEach(MonitorInputSource.allCases) { s in
-                                        Text(s.displayName).tag(s)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 170)
+                        Picker("视频输入源", selection: Binding(
+                            get: { disp.inputSource },
+                            set: { state.setInputSource($0, for: disp.id) }
+                        )) {
+                            ForEach(MonitorInputSource.allCases) { s in
+                                Text(s.displayName).tag(s)
                             }
+                        }
 
-                            HStack {
-                                Text("硬件对比度").foregroundStyle(.secondary)
+                        LabeledContent("硬件对比度") {
+                            HStack(spacing: 8) {
                                 Slider(
                                     value: Binding(
                                         get: { Double(disp.hardwareContrast) },
@@ -155,73 +133,62 @@ public struct SettingsWindowView: View {
                                     in: 0...100,
                                     step: 1
                                 )
+                                .frame(width: 150)
                                 .disabled(disp.info.isHDREnabled)
                                 Text("\(disp.hardwareContrast)")
                                     .font(.system(size: 12, design: .monospaced))
-                                    .frame(width: 30, alignment: .trailing)
-                            }
-
-                            if disp.info.vendorProfile.usesTitan99Protocol {
-                                Divider()
-                                HStack {
-                                    Text("硬件伽马曲线").foregroundStyle(.secondary)
-                                    Spacer()
-                                    Picker("", selection: Binding(
-                                        get: { disp.titanGamma },
-                                        set: { state.setTitanGamma($0, for: disp.id) }
-                                    )) {
-                                        ForEach(TitanGamma.allCases) { g in
-                                            Text(g.displayName).tag(g)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 170)
-                                    .disabled(disp.info.isHDREnabled)
-                                }
-
-                                HStack {
-                                    Text("泰坦 HDR 风格").foregroundStyle(.secondary)
-                                    Spacer()
-                                    Picker("", selection: Binding(
-                                        get: { disp.titanHDRMode },
-                                        set: { state.setTitanHDRMode($0, for: disp.id) }
-                                    )) {
-                                        ForEach(TitanHDRMode.allCases) { h in
-                                            Text(h.displayName).tag(h)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 170)
-                                }
-                            }
-
-                            Divider()
-                            HStack {
-                                Text("当前状态")
                                     .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(statusSummary(disp))
-                                    .font(.system(size: 11.5))
+                                    .frame(width: 28, alignment: .trailing)
+                            }
+                        }
+
+                        if disp.info.vendorProfile.usesTitan99Protocol {
+                            Picker("硬件伽马曲线", selection: Binding(
+                                get: { disp.titanGamma },
+                                set: { state.setTitanGamma($0, for: disp.id) }
+                            )) {
+                                ForEach(TitanGamma.allCases) { g in
+                                    Text(g.displayName).tag(g)
+                                }
+                            }
+                            .disabled(disp.info.isHDREnabled)
+
+                            Picker("泰坦 HDR 风格", selection: Binding(
+                                get: { disp.titanHDRMode },
+                                set: { state.setTitanHDRMode($0, for: disp.id) }
+                            )) {
+                                ForEach(TitanHDRMode.allCases) { h in
+                                    Text(h.displayName).tag(h)
+                                }
+                            }
+                        }
+                    }
+
+                    Section("遥测状态") {
+                        LabeledContent("显示模式") {
+                            Text(disp.info.isHDREnabled ? "HDR" : "SDR")
+                                .foregroundStyle(.secondary)
+                        }
+                        if let audio = state.activeExternalAudioName {
+                            LabeledContent("外接屏音频接管") {
+                                Text("\(audio)（已激活）")
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        if !disp.firmwareVersion.isEmpty {
+                            LabeledContent("显示器固件") {
+                                Text("v\(disp.firmwareVersion)")
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .padding(8)
+                        LabeledContent("色彩曲线状态") {
+                            Text(disp.info.hasResidualGammaDimming ? "存在残留软件压暗" : "纯净 1:1")
+                                .foregroundStyle(disp.info.hasResidualGammaDimming ? .orange : .secondary)
+                        }
                     }
                 }
             }
         }
-    }
-
-    private func statusSummary(_ disp: ExternalDisplayState) -> String {
-        var parts: [String] = []
-        parts.append(disp.info.isHDREnabled ? "HDR 开启" : "SDR")
-        if let nits = disp.nits, disp.info.isHDREnabled {
-            parts.append(String(format: "%.0f nits", nits))
-        }
-        if !disp.firmwareVersion.isEmpty {
-            parts.append("固件 v\(disp.firmwareVersion)")
-        }
-        parts.append(disp.info.hasResidualGammaDimming ? "存在残留 Gamma 压暗" : "Gamma 纯净")
-        return parts.joined(separator: " · ")
+        .formStyle(.grouped)
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 import LumaCore
 
-/// 仿 macOS 原生控制中心风格的极简托盘菜单
+/// 极致精简、高呼吸感的仿 macOS 控制中心菜单栏弹窗
 public struct MenuBarPopoverView: View {
     @ObservedObject var state: LumaState
     let onOpenSettings: () -> Void
@@ -10,35 +10,38 @@ public struct MenuBarPopoverView: View {
     public var body: some View {
         VStack(spacing: 10) {
             if state.hasLegacyMonitorControl {
-                legacyConflictRow
+                legacyConflictBanner
             } else if state.hasResidualGamma {
-                residualGammaRow
+                residualGammaBanner
             }
 
-            if state.externalDisplays.isEmpty && state.builtInDisplay == nil {
+            if !state.externalDisplays.isEmpty {
+                ForEach(state.externalDisplays) { disp in
+                    externalDisplayCard(disp)
+                }
+            } else if state.builtInDisplay != nil {
+                // 仅在外出单用 MacBook（未接外接屏）时展示内置屏卡片
+                builtInFallbackCard
+            } else {
                 Text("未检测到显示器")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                    .padding(.vertical, 20)
+                    .padding(.vertical, 16)
             }
 
-            ForEach(state.externalDisplays) { disp in
-                externalDisplayCard(disp)
-            }
-
-            if state.builtInDisplay != nil {
-                builtInDisplayCard
+            // 仅在尚未授辅助功能权限时温和提示（授权完毕自动消失，零常驻噪音）
+            if !state.accessibilityGranted {
+                permissionTipRow
             }
 
             Divider()
                 .padding(.vertical, 2)
 
-            // 标准 macOS 原生菜单栏底部操作行（清晰明了）
             VStack(spacing: 2) {
-                NativeMenuActionRow(title: "设置与高级调节…", shortcut: "⌘,", icon: "slider.horizontal.3") {
+                NativeMenuActionRow(title: "设置…", shortcut: "⌘,", icon: "gearshape") {
                     onOpenSettings()
                 }
-                NativeMenuActionRow(title: "退出 LumaBar", shortcut: "⌘Q", icon: "power", isDestructive: false) {
+                NativeMenuActionRow(title: "退出 LumaBar", shortcut: "⌘Q", icon: "power") {
                     onQuit()
                 }
             }
@@ -46,47 +49,36 @@ public struct MenuBarPopoverView: View {
         .padding(.horizontal, 12)
         .padding(.top, 12)
         .padding(.bottom, 8)
-        .frame(width: 304)
+        .frame(width: 292)
     }
 
-    // MARK: - 外接显示器原生控制卡
+    // MARK: - 外接屏主卡片（通栏对齐 · 无折行 · 无重复开关 · 无音量条）
 
     private func externalDisplayCard(_ disp: ExternalDisplayState) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            // 标题行：仅显示器名 + 极简 HDR 开关
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 11) {
+            // 标题行：显示器名与亮度数值左右齐平，永不折行
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(disp.info.friendlyName)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
-                Spacer()
-                if disp.info.supportsHDR {
-                    HStack(spacing: 5) {
-                        Text("HDR")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Toggle("", isOn: Binding(
-                            get: { disp.info.isHDREnabled },
-                            set: { state.setHDR($0, for: disp.id) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .disabled(disp.isSwitchingMode)
-                    }
-                }
+                Spacer(minLength: 6)
+                Text(brightnessReadout(disp))
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
 
-            // Apple Control Center 原生胶囊亮度滑块
+            // 通栏 Apple Control Center 纯白滑块（左右与下方分段条严丝合缝对齐）
             NativeControlCenterSlider(
                 value: Binding(
                     get: { disp.sliderBrightness },
                     set: { state.setExternalBrightness(displayID: disp.id, slider: $0) }
                 ),
-                icon: "sun.max.fill",
-                trailingLabel: brightnessCaption(disp)
+                icon: disp.sliderBrightness <= 0.01 ? "sun.min.fill" : "sun.max.fill"
             )
 
-            // 精简 3 档一键色彩模式（免懂专业术语）
+            // 极简 3 档原生分段控制（单一模式入口，零视觉冗余）
             let presets = ColorModePreset.presets(for: disp.info.vendorProfile)
             Picker("", selection: Binding(
                 get: { disp.activePresetID },
@@ -104,63 +96,35 @@ public struct MenuBarPopoverView: View {
             .labelsHidden()
             .controlSize(.regular)
             .disabled(disp.isSwitchingMode)
-
-            // 音量单行（仅支持时显示，同样保持原生质感）
-            if disp.supportsVolume {
-                HStack(spacing: 8) {
-                    Button {
-                        state.toggleMute(displayID: disp.id)
-                    } label: {
-                        Image(systemName: disp.muted || disp.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18, height: 18)
-                    }
-                    .buttonStyle(.plain)
-
-                    NativeControlCenterSlider(
-                        value: Binding(
-                            get: { disp.muted ? 0 : disp.volume / 100.0 },
-                            set: { state.setVolume(displayID: disp.id, percent: $0 * 100.0) }
-                        ),
-                        icon: nil,
-                        trailingLabel: disp.muted ? "静音" : "\(Int(disp.volume))%",
-                        compact: true
-                    )
-                }
-            }
         }
-        .padding(11)
+        .padding(12)
         .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
     }
 
-    private func brightnessCaption(_ disp: ExternalDisplayState) -> String {
+    private func brightnessReadout(_ disp: ExternalDisplayState) -> String {
         if disp.pipelineMode == .nativeHDRReference, let nits = disp.nits {
-            return String(format: "%.0f nit", nits)
+            return String(format: "%.0f nits", nits)
         }
         return "\(Int((disp.sliderBrightness * 100).rounded()))%"
     }
 
-    // MARK: - MacBook 内置屏卡（带同步 & 防黑屏）
+    // MARK: - 纯笔记本模式兜底卡
 
-    private var builtInDisplayCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+    private var builtInFallbackCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .firstTextBaseline) {
                 Text("MacBook 内置屏")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if !state.externalDisplays.isEmpty {
-                    HStack(spacing: 5) {
-                        Text("同步")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Toggle("", isOn: $state.syncDisplays)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                    }
-                    .help("开启后，拖动滑块或直接按笔记本键盘 F1/F2 亮度键均可同步调节外接屏，且最低亮度不黑屏")
-                }
+                Text("\(Int((state.builtInSlider * 100).rounded()))%")
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
 
             NativeControlCenterSlider(
@@ -168,22 +132,46 @@ public struct MenuBarPopoverView: View {
                     get: { state.builtInSlider },
                     set: { state.setBuiltInBrightness(slider: $0) }
                 ),
-                icon: "sun.min.fill",
-                trailingLabel: "\(Int((state.builtInSlider * 100).rounded()))%"
+                icon: state.builtInSlider <= 0.01 ? "sun.min.fill" : "sun.max.fill"
             )
         }
-        .padding(11)
+        .padding(12)
         .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
     }
 
-    // MARK: - 冲突轻提示（平时不出现）
+    // MARK: - 轻量按需提示条
 
-    private var legacyConflictRow: some View {
+    private var permissionTipRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "keyboard")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Text("开启外屏音量键与防黑屏接管")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("授权") {
+                state.requestAccessibilityPermission()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private var legacyConflictBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.orange)
-                .font(.system(size: 13))
-            Text("检测到旧版控屏软件正在运行")
+                .font(.system(size: 12.5))
+            Text("旧版控屏软件正在运行")
                 .font(.system(size: 11.5))
                 .lineLimit(1)
             Spacer()
@@ -195,10 +183,10 @@ public struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    private var residualGammaRow: some View {
+    private var residualGammaBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "wand.and.stars")
                 .foregroundStyle(.secondary)
@@ -214,79 +202,66 @@ public struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
 
-// MARK: - Apple Control Center 原生纯白圆润滑块
+// MARK: - 通栏 Apple Control Center 原生纯白滑块
 
 public struct NativeControlCenterSlider: View {
     @Binding var value: Double
-    let icon: String?
-    let trailingLabel: String
-    var compact: Bool = false
+    let icon: String
 
     public var body: some View {
-        let height: CGFloat = compact ? 18 : 22
-        HStack(spacing: 8) {
-            GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let clamped = max(0, min(1, value))
-                let knob = height - 2
-                let fillW = max(height, w * clamped)
+        let height: CGFloat = 24
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let clamped = max(0, min(1, value))
+            let knob = height - 2
+            let fillW = max(height, w * clamped)
 
-                ZStack(alignment: .leading) {
-                    // 轨道底色
-                    Capsule()
-                        .fill(Color.primary.opacity(0.12))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.12))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
 
-                    // 原生纯白高亮填充条（高还原 macOS Control Center）
-                    Capsule()
-                        .fill(Color.white.opacity(0.92))
-                        .frame(width: fillW)
-                        .shadow(color: Color.black.opacity(0.08), radius: 1, y: 0.5)
+                Capsule()
+                    .fill(Color.white.opacity(0.94))
+                    .frame(width: fillW)
 
-                    // 左侧内嵌太阳图标
-                    if let icon {
-                        Image(systemName: icon)
-                            .font(.system(size: compact ? 10 : 11, weight: .semibold))
-                            .foregroundStyle(Color.black.opacity(0.52))
-                            .frame(width: height, height: height)
-                    }
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.black.opacity(0.50))
+                    .frame(width: height, height: height)
 
-                    // 末端柔滑圆形推钮
-                    Circle()
-                        .fill(Color.white)
-                        .shadow(color: Color.black.opacity(0.22), radius: 2, y: 0.5)
-                        .frame(width: knob, height: knob)
-                        .offset(x: max(1, min(w - knob - 1, fillW - knob - 1)))
-                }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { drag in
-                            let ratio = max(0, min(1, drag.location.x / w))
-                            value = ratio
-                        }
-                )
+                Circle()
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.5)
+                    .frame(width: knob, height: knob)
+                    .offset(x: max(1, min(w - knob - 1, fillW - knob - 1)))
             }
-            .frame(height: height)
-
-            Text(trailingLabel)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .frame(width: 46, alignment: .trailing)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let ratio = max(0, min(1, drag.location.x / w))
+                        value = ratio
+                    }
+            )
         }
+        .frame(height: height)
     }
 }
 
-// MARK: - 原生菜单栏底部高亮行（解决退出按钮不明显）
+// MARK: - 原生菜单栏底部高亮操作行
 
 private struct NativeMenuActionRow: View {
     let title: String
     let shortcut: String
     let icon: String
-    var isDestructive: Bool = false
     let action: () -> Void
 
     @ObservedObject private var hoverModel = HoverFlag()
@@ -307,7 +282,7 @@ private struct NativeMenuActionRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
-            .foregroundStyle(hoverModel.isHovered ? .white : (isDestructive ? .red : .primary))
+            .foregroundStyle(hoverModel.isHovered ? .white : .primary)
             .background(
                 hoverModel.isHovered ? Color.accentColor : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
