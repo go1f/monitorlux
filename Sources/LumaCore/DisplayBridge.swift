@@ -1,0 +1,269 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import ColorSync
+import IOKit
+
+/// ColorSync ICC 色彩配置文件选项
+public enum ColorProfileChoice: String, CaseIterable, Identifiable, Codable, Sendable {
+    case factory = "factory"
+    case displayP3 = "display-p3"
+    case sRGB = "srgb"
+    case adobeRGB = "adobe-rgb"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .factory: return "出厂默认"
+        case .displayP3: return "Display P3"
+        case .sRGB: return "sRGB"
+        case .adobeRGB: return "Adobe RGB"
+        }
+    }
+
+    public var systemICCPath: String? {
+        switch self {
+        case .factory: return nil
+        case .displayP3: return "/System/Library/ColorSync/Profiles/Display P3.icc"
+        case .sRGB: return "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
+        case .adobeRGB: return "/System/Library/ColorSync/Profiles/AdobeRGB1998.icc"
+        }
+    }
+}
+
+/// 在线显示器完整信息快照
+public struct DisplayInfo: Identifiable, Equatable, Sendable {
+    public let id: CGDirectDisplayID
+    public let name: String
+    public let vendorID: UInt32
+    public let productID: UInt32
+    public let isBuiltIn: Bool
+    public let vendorProfile: DisplayVendorProfile
+    public let supportsHDR: Bool
+    public let isHDREnabled: Bool
+    public let canUseNativeBrightness: Bool
+    public let currentNativeBrightness: Float?
+    public let currentNits: Double?
+    public let edrPotentialMax: Double
+    public let gammaScaleMax: Float
+    public let currentProfileChoice: ColorProfileChoice
+    public let currentProfileName: String
+
+    public var hasResidualGammaDimming: Bool {
+        gammaScaleMax < 0.985
+    }
+
+    public var friendlyName: String {
+        switch vendorProfile {
+        case .appleBuiltIn:
+            return "MacBook 内置屏"
+        case .aocU27U2DP:
+            return name.uppercased() == "U27U2D" ? "AOC U27U2DP Ultra" : name
+        default:
+            return name
+        }
+    }
+}
+
+/// macOS 原生显示 API 桥接：DisplayServices / CoreDisplay / IOMFB / ColorSync
+public final class DisplayBridge: @unchecked Sendable {
+    private typealias DSCanChangeFn = @convention(c) (CGDirectDisplayID) -> Bool
+    private typealias DSGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias DSSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private typealias CDSupportsHDRFn = @convention(c) (CGDirectDisplayID) -> Bool
+    private typealias CDIsHDRFn = @convention(c) (CGDirectDisplayID) -> Bool
+    private typealias CDSetHDRFn = @convention(c) (CGDirectDisplayID, Bool) -> Void
+
+    private let dsCanChange: DSCanChangeFn?
+    private let dsGetBrightness: DSGetBrightnessFn?
+    private let dsSetBrightness: DSSetBrightnessFn?
+    private let cdSupportsHDR: CDSupportsHDRFn?
+    private let cdIsHDR: CDIsHDRFn?
+    private let cdSetHDR: CDSetHDRFn?
+
+    public init() {
+        _ = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+        _ = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
+        func load<T>(_ name: String, as type: T.Type) -> T? {
+            dlsym(UnsafeMutableRawPointer(bitPattern: -2), name).map { unsafeBitCast($0, to: T.self) }
+        }
+        dsCanChange = load("DisplayServicesCanChangeBrightness", as: DSCanChangeFn.self)
+        dsGetBrightness = load("DisplayServicesGetBrightness", as: DSGetBrightnessFn.self)
+        dsSetBrightness = load("DisplayServicesSetBrightness", as: DSSetBrightnessFn.self)
+        cdSupportsHDR = load("CoreDisplay_Display_SupportsHDRMode", as: CDSupportsHDRFn.self)
+        cdIsHDR = load("CoreDisplay_Display_IsHDRModeEnabled", as: CDIsHDRFn.self)
+        cdSetHDR = load("CoreDisplay_Display_SetHDRModeEnabled", as: CDSetHDRFn.self)
+    }
+
+    public func listDisplays(includeNits: Bool = true) -> [DisplayInfo] {
+        let nitsMap = includeNits ? readIOMFBNitsByProduct() : [:]
+        return NSScreen.screens.compactMap { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return nil
+            }
+            let id = CGDirectDisplayID(num.uint32Value)
+            let name = screen.localizedName
+            let isBuiltIn = CGDisplayIsBuiltin(id) != 0
+            let vendorID = CGDisplayVendorNumber(id)
+            let productID = CGDisplayModelNumber(id)
+            let profile = DisplayVendorProfile.detect(name: name, vendorID: vendorID, productID: productID, isBuiltIn: isBuiltIn)
+
+            let supportsHDR = cdSupportsHDR?(id) ?? false
+            let isHDR = cdIsHDR?(id) ?? false
+            let canNative = dsCanChange?(id) ?? isBuiltIn
+            let nativeVal = getNativeBrightness(displayID: id)
+            let gammaMax = readGammaMax(displayID: id)
+            let (profName, profChoice) = readColorProfile(displayID: id)
+
+            let nits: Double?
+            if isBuiltIn {
+                nits = nitsMap["builtin"]
+            } else {
+                nits = nitsMap["\(vendorID):\(productID)"] ?? nitsMap["external_first"]
+            }
+
+            return DisplayInfo(
+                id: id,
+                name: name,
+                vendorID: vendorID,
+                productID: productID,
+                isBuiltIn: isBuiltIn,
+                vendorProfile: profile,
+                supportsHDR: supportsHDR,
+                isHDREnabled: isHDR,
+                canUseNativeBrightness: canNative,
+                currentNativeBrightness: nativeVal,
+                currentNits: nits,
+                edrPotentialMax: Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue),
+                gammaScaleMax: gammaMax,
+                currentProfileChoice: profChoice,
+                currentProfileName: profName
+            )
+        }
+    }
+
+    public func getNativeBrightness(displayID: CGDirectDisplayID) -> Float? {
+        guard let fn = dsGetBrightness else { return nil }
+        var val: Float = -1
+        return fn(displayID, &val) == 0 ? val : nil
+    }
+
+    @discardableResult
+    public func setNativeBrightness(displayID: CGDirectDisplayID, value: Float) -> Bool {
+        guard let fn = dsSetBrightness else { return false }
+        return fn(displayID, max(0.0, min(1.0, value))) == 0
+    }
+
+    public func isHDREnabled(displayID: CGDirectDisplayID) -> Bool {
+        cdIsHDR?(displayID) ?? false
+    }
+
+    @discardableResult
+    public func setHDREnabled(displayID: CGDirectDisplayID, enabled: Bool) -> Bool {
+        guard let fn = cdSetHDR else { return false }
+        fn(displayID, enabled)
+        return true
+    }
+
+    public func readGammaMax(displayID: CGDirectDisplayID) -> Float {
+        var r = [CGGammaValue](repeating: 1, count: 256)
+        var g = [CGGammaValue](repeating: 1, count: 256)
+        var b = [CGGammaValue](repeating: 1, count: 256)
+        var count: UInt32 = 0
+        guard CGGetDisplayTransferByTable(displayID, 256, &r, &g, &b, &count) == .success, count > 0 else {
+            return 1.0
+        }
+        let last = Int(count - 1)
+        return max(r[last], max(g[last], b[last]))
+    }
+
+    public func restoreCleanGamma() {
+        CGDisplayRestoreColorSyncSettings()
+    }
+
+    public func readColorProfile(displayID: CGDirectDisplayID) -> (name: String, choice: ColorProfileChoice) {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
+              let info = ColorSyncDeviceCopyDeviceInfo(kColorSyncDisplayDeviceClass.takeUnretainedValue(), uuid)?.takeRetainedValue() as? [String: Any] else {
+            return ("出厂默认", .factory)
+        }
+        var activeURL: URL?
+        if let custom = info["CustomProfiles"] as? [String: Any], let url = custom["1"] as? URL {
+            activeURL = url
+        } else if let factory = info["FactoryProfiles"] as? [String: Any],
+                  let entry = factory["1"] as? [String: Any],
+                  let url = entry["DeviceProfileURL"] as? URL {
+            activeURL = url
+        }
+        guard let url = activeURL else { return ("出厂默认", .factory) }
+        let path = url.path
+        if path == ColorProfileChoice.displayP3.systemICCPath { return ("Display P3", .displayP3) }
+        if path == ColorProfileChoice.sRGB.systemICCPath { return ("sRGB", .sRGB) }
+        if path == ColorProfileChoice.adobeRGB.systemICCPath { return ("Adobe RGB", .adobeRGB) }
+        return ("出厂默认", .factory)
+    }
+
+    @discardableResult
+    public func setColorProfile(displayID: CGDirectDisplayID, choice: ColorProfileChoice) -> Bool {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else { return false }
+        let profileValue: Any
+        if let iccPath = choice.systemICCPath {
+            guard FileManager.default.fileExists(atPath: iccPath) else { return false }
+            profileValue = URL(fileURLWithPath: iccPath) as CFURL
+        } else {
+            profileValue = kCFNull as Any
+        }
+        let dict: [CFString: Any] = [
+            kColorSyncDeviceDefaultProfileID.takeUnretainedValue(): profileValue,
+            kColorSyncProfileUserScope.takeUnretainedValue(): kCFPreferencesCurrentUser,
+            kColorSyncProfileHostScope.takeUnretainedValue(): kCFPreferencesCurrentHost
+        ]
+        return ColorSyncDeviceSetCustomProfiles(
+            kColorSyncDisplayDeviceClass.takeUnretainedValue(),
+            uuid,
+            dict as CFDictionary
+        )
+    }
+
+    /// 按 vendor:product 读取 Apple Silicon IOMFB 实时尼特参考白点（应在后台节流调用）
+    public func readIOMFBNitsByProduct() -> [String: Double] {
+        var map: [String: Double] = [:]
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleCLCD2"), &iter) == KERN_SUCCESS else {
+            return map
+        }
+        defer { IOObjectRelease(iter) }
+
+        while case let svc = IOIteratorNext(iter), svc != 0 {
+            defer { IOObjectRelease(svc) }
+            guard let levelNum = IORegistryEntryCreateCFProperty(svc, "IOMFBBrightnessLevel" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber else {
+                continue
+            }
+            let nits = Double(levelNum.int64Value) / 65536.0
+            let attrs = IORegistryEntryCreateCFProperty(svc, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any]
+            let prod = attrs?["ProductAttributes"] as? [String: Any]
+            let mfg = prod?["ManufacturerID"] as? String ?? ""
+            if mfg == "00-10-fa" {
+                map["builtin"] = nits
+            } else {
+                let v = (prod?["LegacyManufacturerID"] as? NSNumber)?.uint32Value ?? 0
+                let p = (prod?["ProductID"] as? NSNumber)?.uint32Value ?? 0
+                if v != 0 {
+                    map["\(v):\(p)"] = nits
+                }
+                if map["external_first"] == nil {
+                    map["external_first"] = nits
+                }
+            }
+        }
+        return map
+    }
+
+    public static func runningLegacyMonitorControl() -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier == "me.guillaumeb.MonitorControl"
+            || $0.bundleIdentifier == "app.monitorcontrol.MonitorControl"
+            || $0.localizedName == "MonitorControl"
+            || $0.bundleIdentifier == "com.titancontrol.app"
+        }
+    }
+}
