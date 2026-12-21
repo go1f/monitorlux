@@ -33,6 +33,10 @@ public struct SettingsWindowView: View {
     private var generalForm: some View {
         Form {
             Section("亮度与防黑屏") {
+                Toggle("开机自动启动 LumaBar", isOn: Binding(
+                    get: { state.launchAtLogin },
+                    set: { state.setLaunchAtLogin($0) }
+                ))
                 Toggle("同步外接屏与 MacBook 亮度", isOn: $state.syncDisplays)
                 Toggle("最低亮度保留可见余度，防止黑屏", isOn: $state.preventBuiltInBlackout)
             }

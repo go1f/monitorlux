@@ -34,7 +34,8 @@ public final class LumaState: ObservableObject {
     @Published public var builtInDisplay: DisplayInfo? = nil
     @Published public var builtInSlider: Double = 0.50
 
-    // 默认偏好：双屏默认同步亮度、外屏音量键默认接管、最低亮度留余度防黑屏
+    // 默认偏好：开机自动启动、双屏默认同步亮度、外屏音量键默认接管、最低亮度留余度防黑屏
+    @Published public var launchAtLogin: Bool = true
     @Published public var syncDisplays: Bool = true {
         didSet {
             UserDefaults.standard.set(syncDisplays, forKey: "syncDisplays")
@@ -110,7 +111,13 @@ public final class LumaState: ObservableObject {
             self?.handleMediaKey(action)
         }
         accessibilityGranted = hotkeys.start(promptPermission: false)
+        launchAtLogin = LaunchAtLoginManager.ensureDefaultEnabledIfFirstLaunch()
         updateBuiltInBrightnessFollower()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        _ = LaunchAtLoginManager.setEnabled(enabled)
+        launchAtLogin = LaunchAtLoginManager.isEnabled
     }
 
     // MARK: - 静默刷新状态

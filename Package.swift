@@ -30,6 +30,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("ServiceManagement"),
                 .linkedFramework("Carbon")
             ]
         ),
