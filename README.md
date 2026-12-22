@@ -65,6 +65,8 @@ MonitorLux installs cleanly **both with and without `--cask`** — and automatic
 
 ```bash
 brew tap go1f/tap
+# On Homebrew 7+, trust the tap once:
+brew trust go1f/tap
 
 # Install MonitorLux.app + `monitorlux` CLI (no --cask flag required)
 brew install go1f/tap/monitorlux
@@ -161,14 +163,14 @@ monitorlux doctor --export-profile ~/.config/monitorlux/profiles/my-monitor.json
       "name" : "P275MV MAX",
       "nativeBrightness" : 0.42,
       "nits" : 165.4,
-      "pipeline" : "native-hdr-reference",
+      "pipeline" : "nativeHDRReference",
       "presets" : [
         "native-p3",
         "srgb",
         "hdr"
       ],
       "productID" : 37090,
-      "profileBadge" : "MiniLED HDR · Mstar 99",
+      "profileBadge" : "QD-MiniLED · Mstar99",
       "profileID" : "titan-army-p275mv-max",
       "protocolKind" : "mstar99",
       "supportsHDR" : true,

@@ -69,6 +69,8 @@
 
 ```bash
 brew tap go1f/tap
+# Homebrew 7+ 首次安装第三方 Tap 需先信任一次：
+brew trust go1f/tap
 
 # 方式一：直接安装 App + `monitorlux` CLI（不加 --cask 即可）
 brew install go1f/tap/monitorlux
