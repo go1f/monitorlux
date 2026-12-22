@@ -201,4 +201,43 @@ struct MonitorLuxCoreTests {
         #expect(snap.last == 99)
         #expect(snap.count < 50)
     }
+
+    @Test("虚拟代理声卡听感增益曲线与外接屏音频匹配过滤")
+    func virtualAudioGainAndDeviceMatching() {
+        #expect(AudioProxyBridge.perceptualGain(forScalar: 0.0, muted: false) == 0.0)
+        #expect(AudioProxyBridge.perceptualGain(forScalar: 0.5, muted: true) == 0.0)
+        #expect(AudioProxyBridge.perceptualGain(forScalar: 1.0, muted: false) == 1.0)
+        let mid = AudioProxyBridge.perceptualGain(forScalar: 0.5, muted: false)
+        #expect(mid > 0.20 && mid < 0.30)
+
+        let ext = DisplayInfo(
+            id: 2,
+            name: "P275MV MAX",
+            vendorID: 12547,
+            productID: 37090,
+            isBuiltIn: false,
+            quirkProfile: .genericExternal,
+            supportsHDR: true,
+            isHDREnabled: true,
+            canUseNativeBrightness: true,
+            currentNativeBrightness: 0.7,
+            currentNits: 160,
+            edrPotentialMax: 4.0,
+            gammaScaleMax: 1.0,
+            currentProfileChoice: .displayP3,
+            currentProfileName: "Factory Default"
+        )
+
+        // 物理 DP 外接屏（无原生音量）应命中
+        let dpMon = AudioOutputDeviceInfo(deviceID: 83, uid: "DP-1", name: "P275MV MAX", transportType: 0x64707274, nativeVolumeSettable: false)
+        #expect(AudioOutputDetector.matchExternalDisplayID(for: dpMon, among: [ext]) == 2)
+
+        // MonitorLux 虚拟声卡自身绝不重复匹配为物理外接屏（防死循环）
+        let virtualDev = AudioOutputDeviceInfo(deviceID: 99, uid: AudioProxyBridge.virtualDeviceUID, name: "P275MV MAX (MonitorLux)", transportType: 0x76697274, nativeVolumeSettable: true)
+        #expect(AudioOutputDetector.matchExternalDisplayID(for: virtualDev, among: [ext]) == nil)
+
+        // 内置扬声器 / 蓝牙耳机绝不误拦截
+        let builtIn = AudioOutputDeviceInfo(deviceID: 71, uid: "BuiltInSpeakerDevice", name: "MacBook Air扬声器", transportType: 0x626C746E, nativeVolumeSettable: true)
+        #expect(AudioOutputDetector.matchExternalDisplayID(for: builtIn, among: [ext]) == nil)
+    }
 }

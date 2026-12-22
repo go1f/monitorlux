@@ -27,6 +27,7 @@ public struct ExternalDisplayState: Identifiable, Equatable {
 @MainActor
 public final class MonitorLuxState: ObservableObject {
     public let engine = MonitorLuxEngine()
+    public let audioProxy = AudioProxyBridge()
     public let hud = LuxHUDController()
     public let hotkeys = HotkeyManager()
 
@@ -35,6 +36,23 @@ public final class MonitorLuxState: ObservableObject {
     @Published public var builtInSlider: Double = 0.50
 
     @Published public var launchAtLogin: Bool = true
+    @Published public var enableVirtualAudioProxy: Bool = true {
+        didSet {
+            audioProxy.enabled = enableVirtualAudioProxy
+            UserDefaults.standard.set(enableVirtualAudioProxy, forKey: "enableVirtualAudioProxy")
+            reconcileVirtualAudio()
+        }
+    }
+    @Published public var virtualAudioMode: VirtualAudioVolumeMode = .hardwareDDC {
+        didSet {
+            audioProxy.preferredMode = virtualAudioMode
+            UserDefaults.standard.set(virtualAudioMode.rawValue, forKey: "virtualAudioVolumeMode")
+            reconcileVirtualAudio()
+        }
+    }
+    @Published public var virtualAudioStatus: VirtualAudioStatus = .inactive
+    @Published public var isInstallingAudioDriver: Bool = false
+    @Published public var audioDriverFeedback: String? = nil
     @Published public var syncDisplays: Bool = true {
         didSet {
             UserDefaults.standard.set(syncDisplays, forKey: "syncDisplays")
@@ -79,6 +97,7 @@ public final class MonitorLuxState: ObservableObject {
     private var builtInFollowerTimer: Timer?
     private var permissionWatchTimer: Timer?
     private var audioOutputListener: Any?
+    private var audioDevicesListener: Any?
     private var lastObservedBuiltInRaw: Float = -1
     private var suppressFollowerUntil: Date = .distantPast
     private var lastDDCSyncDate: Date = .distantPast
@@ -131,13 +150,41 @@ public final class MonitorLuxState: ObservableObject {
         if ud.object(forKey: "usePerceptualSDRCurve") != nil { usePerceptualSDRCurve = ud.bool(forKey: "usePerceptualSDRCurve") }
         if ud.object(forKey: "interceptBrightnessKeys") != nil { interceptBrightnessKeys = ud.bool(forKey: "interceptBrightnessKeys") }
         if ud.object(forKey: "interceptExternalVolumeKeysV2") != nil { interceptVolumeKeys = ud.bool(forKey: "interceptExternalVolumeKeysV2") }
+        if ud.object(forKey: "enableVirtualAudioProxy") != nil { enableVirtualAudioProxy = ud.bool(forKey: "enableVirtualAudioProxy") }
+        if let rawMode = ud.string(forKey: "virtualAudioVolumeMode"),
+           let parsedMode = VirtualAudioVolumeMode(rawValue: rawMode) {
+            virtualAudioMode = parsedMode
+        }
 
         engine.preventBuiltInBlackout = preventBuiltInBlackout
         engine.usePerceptualSDRCurve = usePerceptualSDRCurve
+        audioProxy.enabled = enableVirtualAudioProxy
+        audioProxy.preferredMode = virtualAudioMode
         hotkeys.interceptBrightnessKeys = interceptBrightnessKeys
         hotkeys.interceptVolumeKeys = interceptVolumeKeys
 
-        // 零 IPC 极速判断，绝不在 CGEventTap 回调中阻塞超时
+        audioProxy.onStatusChange = { [weak self] status in
+            DispatchQueue.main.async {
+                self?.applyVirtualAudioStatus(status)
+            }
+        }
+        audioProxy.onHardwareVolumeSync = { [weak self] displayID, percent, muted in
+            guard let self else { return }
+            self.engine.setVolume(for: displayID, percent: percent)
+            if let ch = self.engine.ddcPool.channel(for: displayID) {
+                let muteVal = muted ? ch.profile.ddc.muteValue : ch.profile.ddc.unmuteValue
+                ch.writeAsync(code: MonitorVCP.audioMutePlain, value: muteVal, via99: false, verify: false)
+            }
+            DispatchQueue.main.async {
+                self.lastLocalVolumeWriteDate = Date()
+                if let idx = self.externalDisplays.firstIndex(where: { $0.id == displayID }) {
+                    self.externalDisplays[idx].volume = Double(percent)
+                    self.externalDisplays[idx].muted = muted
+                }
+            }
+        }
+
+        // 零 IPC 极速判断：仅在未启用虚拟声卡代理且物理外接屏为默认输出时，才由按键接管兜底
         let cache = audioCache
         hotkeys.shouldInterceptVolume = {
             cache.hasExternalAudio()
@@ -148,8 +195,12 @@ public final class MonitorLuxState: ObservableObject {
         }
         accessibilityGranted = hotkeys.start(promptPermission: false)
         launchAtLogin = LaunchAtLoginManager.ensureDefaultEnabledIfFirstLaunch()
+        virtualAudioStatus = audioProxy.currentStatus()
         audioOutputListener = AudioOutputDetector.startDefaultOutputObserver { [weak self] in
-            self?.refreshAudioRoutingCache()
+            self?.handleAudioEnvironmentChanged()
+        }
+        audioDevicesListener = AudioOutputDetector.startDevicesObserver { [weak self] in
+            self?.handleAudioEnvironmentChanged()
         }
         updateBuiltInBrightnessFollower()
         startPermissionWatcherIfNeeded()
@@ -181,8 +232,49 @@ public final class MonitorLuxState: ObservableObject {
         }
     }
 
+    nonisolated private func handleAudioEnvironmentChanged() {
+        let displays = audioCache.currentDisplays()
+        audioProxy.reconcile(displays: displays, ddcPool: engine.ddcPool)
+        refreshAudioRoutingCache()
+    }
+
+    private func reconcileVirtualAudio() {
+        let displays = audioCache.currentDisplays()
+        audioProxy.reconcile(displays: displays, ddcPool: engine.ddcPool)
+    }
+
+    private func applyVirtualAudioStatus(_ status: VirtualAudioStatus) {
+        virtualAudioStatus = status
+        if status.isBridging, let dispID = status.targetDisplayID {
+            // 虚拟声卡桥接激活时，直接把 UI 声音卡片绑定到目标显示器，同时停止拦截系统音量键（让原生 HUD 亮起来）
+            audioCache.setExternalAudioDisplayID(nil)
+            activeExternalAudioDisplayID = dispID
+            activeExternalAudioName = status.targetDeviceName
+            if let idx = externalDisplays.firstIndex(where: { $0.id == dispID }) {
+                externalDisplays[idx].volume = Double(status.volumePercent)
+                externalDisplays[idx].muted = status.isMuted
+            }
+        } else {
+            bgQueue.async { [weak self] in
+                self?.refreshAudioRoutingCache()
+            }
+        }
+    }
+
     nonisolated private func refreshAudioRoutingCache() {
         let displays = audioCache.currentDisplays()
+        let proxySnap = audioProxy.currentStatus()
+        if proxySnap.isBridging, let dispID = proxySnap.targetDisplayID {
+            // 虚拟声卡正在桥接 -> 键盘 F10/F11/F12 交给 macOS 原生处理（零权限 + 原生顶部音量胶囊）
+            audioCache.setExternalAudioDisplayID(nil)
+            DispatchQueue.main.async { [weak self] in
+                self?.virtualAudioStatus = proxySnap
+                self?.activeExternalAudioDisplayID = dispID
+                self?.activeExternalAudioName = proxySnap.targetDeviceName
+            }
+            return
+        }
+
         let extAudioID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays)
         let audioName: String?
         if extAudioID != nil, let audioOut = AudioOutputDetector.currentDefaultOutput() {
@@ -193,8 +285,77 @@ public final class MonitorLuxState: ObservableObject {
 
         audioCache.setExternalAudioDisplayID(extAudioID)
         DispatchQueue.main.async { [weak self] in
+            self?.virtualAudioStatus = proxySnap
             self?.activeExternalAudioDisplayID = extAudioID
             self?.activeExternalAudioName = audioName
+        }
+    }
+
+    /// 是否应提示一键安装轻量原生音频驱动（仅在驱动未安装且外接屏正在播音时提示，无任何高危权限警告）
+    public var shouldSuggestAudioDriverInstall: Bool {
+        !virtualAudioStatus.driverLoaded && activeAudioExternalDisplay != nil
+    }
+
+    public func installAudioDriver() {
+        guard !isInstallingAudioDriver else { return }
+        isInstallingAudioDriver = true
+        audioDriverFeedback = nil
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try AudioDriverInstaller.installWithAdminPrompt()
+                // 等待 coreaudiod 重启并加载 HAL 插件
+                Thread.sleep(forTimeInterval: 1.8)
+                DispatchQueue.main.async {
+                    self.isInstallingAudioDriver = false
+                    self.audioDriverFeedback = L10n.t(
+                        "Native audio driver installed. macOS volume HUD & keys are now unlocked!",
+                        "原生音频驱动已就绪，系统顶部音量胶囊与 F10–F12 已解锁！"
+                    )
+                    self.refreshDisplays(syncDDCIfStale: true)
+                }
+            } catch AudioDriverInstallError.userCancelled {
+                DispatchQueue.main.async {
+                    self.isInstallingAudioDriver = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isInstallingAudioDriver = false
+                    self.audioDriverFeedback = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func uninstallAudioDriver() {
+        guard !isInstallingAudioDriver else { return }
+        isInstallingAudioDriver = true
+        audioDriverFeedback = nil
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            self.audioProxy.shutdown()
+            do {
+                try AudioDriverInstaller.uninstallWithAdminPrompt()
+                Thread.sleep(forTimeInterval: 1.6)
+                DispatchQueue.main.async {
+                    self.isInstallingAudioDriver = false
+                    self.audioDriverFeedback = L10n.t(
+                        "Native audio driver uninstalled.",
+                        "原生音频驱动已卸载。"
+                    )
+                    self.refreshDisplays(syncDDCIfStale: false)
+                }
+            } catch AudioDriverInstallError.userCancelled {
+                DispatchQueue.main.async {
+                    self.isInstallingAudioDriver = false
+                    self.reconcileVirtualAudio()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isInstallingAudioDriver = false
+                    self.audioDriverFeedback = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -229,6 +390,7 @@ public final class MonitorLuxState: ObservableObject {
         audioCache.updateDisplays(all)
 
         engine.ddcPool.refreshChannels(for: all)
+        audioProxy.reconcile(displays: all, ddcPool: engine.ddcPool)
         bgQueue.async { [weak self] in
             self?.refreshAudioRoutingCache()
         }
@@ -327,6 +489,7 @@ public final class MonitorLuxState: ObservableObject {
                         )
                     }
                     let allowVolumeSync = Date().timeIntervalSince(self.lastLocalVolumeWriteDate) > 3.0
+                        && !(self.virtualAudioStatus.isBridging && self.virtualAudioStatus.targetDisplayID == item.0)
                     if allowVolumeSync {
                         if let v = item.2 { self.externalDisplays[idx].volume = Double(v) }
                         if let m = item.3 { self.externalDisplays[idx].muted = m }
@@ -483,9 +646,16 @@ public final class MonitorLuxState: ObservableObject {
         externalDisplays[idx].volume = Double(clamped)
         if clamped > 0 && externalDisplays[idx].muted {
             externalDisplays[idx].muted = false
-            if let ch = engine.ddcPool.channel(for: displayID) {
-                ch.writeAsync(code: MonitorVCP.audioMutePlain, value: ch.profile.ddc.unmuteValue, via99: false, verify: false)
-            }
+        }
+
+        if virtualAudioStatus.isBridging && virtualAudioStatus.targetDisplayID == displayID {
+            // 统一写入虚拟声卡原生音量 -> macOS 控制中心、系统设置与 DDC/软件增益自动全链路同步
+            audioProxy.setVirtualVolume(percent: clamped)
+            return
+        }
+
+        if clamped > 0, let ch = engine.ddcPool.channel(for: displayID) {
+            ch.writeAsync(code: MonitorVCP.audioMutePlain, value: ch.profile.ddc.unmuteValue, via99: false, verify: false)
         }
         engine.setVolume(for: displayID, percent: clamped)
         if showHUD {
@@ -516,6 +686,7 @@ public final class MonitorLuxState: ObservableObject {
         let displays = audioCache.currentDisplays()
 
         guard let targetID = displayID
+            ?? activeExternalAudioDisplayID
             ?? audioCache.currentExternalAudioDisplayID()
             ?? AudioOutputDetector.activeExternalAudioDisplayID(among: displays)
             ?? externalDisplays.first?.id,
@@ -525,6 +696,12 @@ public final class MonitorLuxState: ObservableObject {
         lastLocalVolumeWriteDate = Date()
         let nextMuted = !externalDisplays[idx].muted
         externalDisplays[idx].muted = nextMuted
+
+        if virtualAudioStatus.isBridging && virtualAudioStatus.targetDisplayID == targetID {
+            audioProxy.setVirtualMuted(nextMuted)
+            return
+        }
+
         if let ch = engine.ddcPool.channel(for: targetID) {
             let val = nextMuted ? ch.profile.ddc.muteValue : ch.profile.ddc.unmuteValue
             ch.writeAsync(code: MonitorVCP.audioMutePlain, value: val, via99: false, verify: false)

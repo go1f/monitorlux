@@ -12,13 +12,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var outsideClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var reconfigDebounce: DispatchWorkItem?
+    private var sigTermSource: DispatchSourceSignal?
+    private var sigIntSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupSignalHandlers()
         setupStatusItem()
         setupPopover()
         observeSystemEvents()
         state.refreshDisplays(syncDDCIfStale: true)
+    }
+
+    private func setupSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { NSApp.terminate(nil) }
+        term.resume()
+        sigTermSource = term
+
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intr.setEventHandler { NSApp.terminate(nil) }
+        intr.resume()
+        sigIntSource = intr
     }
 
     private func setupStatusItem() {
@@ -107,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 490, height: 552),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 708),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -163,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        state.audioProxy.shutdown()
         state.hotkeys.stop()
         stopPopoverMonitors()
     }

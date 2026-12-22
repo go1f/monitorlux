@@ -2,12 +2,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-2.0.2}"
+VERSION="${1:-2.1.0}"
 DIST="$ROOT/dist"
 APP="$DIST/MonitorLux.app"
 
 rm -rf "$DIST"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Profiles" "$APP/Contents/Resources/bin"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Profiles" "$APP/Contents/Resources/bin" "$APP/Contents/Resources/AudioDriver"
+
+echo "==> Building MonitorLuxAudio.driver (CoreAudio HAL virtual volume plug-in)..."
+"$ROOT/scripts/build-audio-driver.sh" "$APP/Contents/Resources/AudioDriver"
 
 echo "==> Building MonitorLux v${VERSION} (Release, arm64)..."
 swift build --package-path "$ROOT" -c release
@@ -54,7 +57,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>202</string>
+    <string>210</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

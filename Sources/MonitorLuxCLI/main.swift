@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import MonitorLuxCore
 
-let appVersion = "2.0.2"
+let appVersion = "2.1.0"
 let engine = MonitorLuxEngine()
 let rawArgs = Array(CommandLine.arguments.dropFirst())
 
@@ -19,6 +19,7 @@ func printUsage() {
       monitorlux hdr <on|off> [--display <q>]                Toggle macOS HDR cleanly with gamma restore
       monitorlux input <auto|dp|usbc|hdmi1|hdmi2> [--display <q>]
                                                              Switch video input source (soft KVM)
+      monitorlux audio-driver <status|install|uninstall>     Manage zero-permission CoreAudio virtual volume driver
       monitorlux restore-gamma                               Reset ColorSync gamma tables to clean 1:1
       monitorlux profiles [--json]                           List built-in & user (~/.config/monitorlux/profiles) profiles
       monitorlux doctor [--json] [--export-profile <path>]   Diagnose DDC/HDR/audio & export a community profile JSON
@@ -113,6 +114,8 @@ struct StatusDisplayJSON: Encodable {
 struct StatusOutputJSON: Encodable {
     let version: String
     let activeExternalAudio: String?
+    let virtualAudioDriverInstalled: Bool
+    let virtualAudioDriverLoaded: Bool
     let conflictingController: String?
     let displays: [StatusDisplayJSON]
 }
@@ -174,7 +177,12 @@ engine.ddcPool.refreshChannels(for: displays)
 
 func buildStatusOutput() -> StatusOutputJSON {
     let audio = AudioOutputDetector.currentDefaultOutput()
-    let extAudio = (audio?.isExternalDisplayWithoutNativeVolume == true) ? audio?.name : nil
+    let extAudio: String?
+    if let audio, audio.isMonitorLuxVirtualDevice || audio.isExternalDisplayWithoutNativeVolume {
+        extAudio = audio.name
+    } else {
+        extAudio = nil
+    }
     let conflict = DisplayBridge.runningConflictingDisplayController()?.localizedName
     let items = displays.map { d -> StatusDisplayJSON in
         let ch = engine.ddcPool.channel(for: d.id)
@@ -205,6 +213,8 @@ func buildStatusOutput() -> StatusOutputJSON {
     return StatusOutputJSON(
         version: appVersion,
         activeExternalAudio: extAudio,
+        virtualAudioDriverInstalled: AudioProxyBridge.isDriverInstalled(),
+        virtualAudioDriverLoaded: AudioProxyBridge.isDriverLoaded(),
         conflictingController: conflict,
         displays: items
     )
@@ -224,8 +234,12 @@ case "status":
             print("  ICC: \(d.colorProfile) | Gamma Max: \(String(format: "%.3f", d.gammaScaleMax))\(d.hasResidualGammaDimming ? " [!] residual dimming" : " (clean)")")
         }
         if let audio = report.activeExternalAudio {
-            print("External audio takeover active: \(audio)")
+            print("External audio active: \(audio)")
         }
+        let drvStr = report.virtualAudioDriverLoaded
+            ? "Loaded (native macOS volume HUD & F10-F12 unlocked)"
+            : (report.virtualAudioDriverInstalled ? "Installed (restart coreaudiod)" : "Not installed")
+        print("Virtual audio driver: \(drvStr)")
     }
 
 case "brightness":
@@ -344,6 +358,41 @@ case "hdr":
     engine.bridge.restoreCleanGamma()
     engine.bridge.setHDREnabled(displayID: target.id, enabled: on)
     print("\(target.friendlyName()): HDR \(on ? "enabled" : "disabled")")
+
+case "audio-driver":
+    let sub = pos.first?.lowercased() ?? "status"
+    switch sub {
+    case "status":
+        let installed = AudioProxyBridge.isDriverInstalled()
+        let loaded = AudioProxyBridge.isDriverLoaded()
+        let bundled = AudioProxyBridge.bundledDriverURL()?.path ?? "not found"
+        print("MonitorLuxAudio.driver installed: \(installed ? "yes" : "no") (\(AudioProxyBridge.driverInstallPath))")
+        print("CoreAudio HAL driver loaded:      \(loaded ? "yes" : "no")")
+        print("Bundled driver source:            \(bundled)")
+    case "install":
+        do {
+            try AudioDriverInstaller.installWithAdminPrompt()
+            print("Installed MonitorLuxAudio.driver and restarted coreaudiod.")
+        } catch {
+            fputs("Install failed: \(error.localizedDescription)\n", stderr)
+            if let src = AudioProxyBridge.bundledDriverURL() {
+                fputs("Manual command:\n  sudo bash -c \"\(AudioDriverInstaller.installShellCommand(sourceURL: src))\"\n", stderr)
+            }
+            exit(1)
+        }
+    case "uninstall":
+        do {
+            try AudioDriverInstaller.uninstallWithAdminPrompt()
+            print("Uninstalled MonitorLuxAudio.driver and restarted coreaudiod.")
+        } catch {
+            fputs("Uninstall failed: \(error.localizedDescription)\n", stderr)
+            fputs("Manual command:\n  sudo bash -c \"\(AudioDriverInstaller.uninstallShellCommand())\"\n", stderr)
+            exit(1)
+        }
+    default:
+        fputs("Usage: monitorlux audio-driver <status|install|uninstall>\n", stderr)
+        exit(1)
+    }
 
 case "restore-gamma":
     engine.bridge.restoreCleanGamma()

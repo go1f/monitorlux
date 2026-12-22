@@ -89,17 +89,18 @@ brew install go1f/tap/monitorlux-cli
 
 前往 [GitHub Releases](https://github.com/go1f/monitorlux/releases/latest) 下载 `MonitorLux-v*-arm64.zip`，解压后将 `MonitorLux.app` 拖入「应用程序」文件夹。
 
+> **免高危权限的原生外屏音量（专为 macOS 27 优化）：** MonitorLux 内置开源轻量 CoreAudio 虚拟代理声卡（`MonitorLuxAudio.driver`）。在菜单栏弹窗或设置中点一下「启用」（或执行 `monitorlux audio-driver install`），即可让 macOS 原生解锁系统顶部音量胶囊档位条、控制中心声音滑条与 `F10/F11/F12`，**完全不需要开启 macOS 27 的「系统与 App 保护覆盖 / 控制整台 Mac」权限**。
+>
 > **首次启动说明（开源自签名版本）：** 本项目为免费开源项目，目前采用本地 Ad-Hoc 签名，未经付费 Apple Developer ID 公证。如首次打开遇到 macOS 安全拦截，在终端执行一次即可：
 > ```bash
 > xattr -cr /Applications/MonitorLux.app
 > ```
-> 若需启用键盘亮度键（`F1 / F2`）及外屏播音自动音量键接管（`F10 / F11 / F12`），请在弹窗引导下于 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 MonitorLux。覆盖升级新版本后如开关已呈开启状态，请先关闭再重新打开一次以刷新 macOS 签名信任。
 
 ---
 
 ## 界面与交互体验
 
-- **苹果控制中心级原生美学**：自动跟随系统深浅色模式与中英文语言；外接屏播音时在显示器卡片下方自动浮现独立的原生「声音」模块卡片（支持拖拽调音与点击静音），弥补 macOS 系统界面无法调外屏音量的缺口；顶部毛玻璃胶囊 HUD 实时呈现 `nits` 亮度与外屏音量，不抢任何输入焦点。
+- **苹果控制中心级原生美学 + 免权限原生音量**：自动跟随系统深浅色与中英文；内置轻量 CoreAudio 虚拟代理声卡，外接屏播音时直接解锁 macOS 原生顶部音量胶囊档位、控制中心滑条与 `F10–F12`（支持无损硬件 DDC 联动与全屏通用软件增益），切回耳机或本机扬声器自动静默停桥，退出应用自动还原系统音频。
 - **一键色域与 HDR 切换**：弹窗内直接切换 `原彩 P3` / `sRGB` / `HDR`，切换过程中自动处理 HDR 握手与 Gamma 表清理。
 - **多屏联动与防黑屏**：可选同步外接屏与 MacBook 内置屏亮度，最低档保留安全可见余度，防止误按黑屏。
 - **零遥测、零联网、极低功耗**：纯本地事件驱动与并发合并队列（Coalesced DDC Worker），零后台轮询浪费。

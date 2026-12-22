@@ -13,12 +13,22 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "MonitorLuxAudioBridgeC",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio")
+            ]
+        ),
+        .target(
             name: "MonitorLuxCore",
+            dependencies: ["MonitorLuxAudioBridgeC"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ColorSync"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("AppKit")
             ]
         ),

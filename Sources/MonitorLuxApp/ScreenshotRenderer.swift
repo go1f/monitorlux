@@ -37,8 +37,8 @@ enum ScreenshotRenderer {
         // 2. 原生设置窗口截图（2x Retina）
         if let settingsImg = renderOffscreenImage(
             SettingsWindowView(state: mockState),
-            width: 490,
-            height: 552,
+            width: 520,
+            height: 708,
             appearance: .darkAqua
         ) {
             saveNSImageAsPNG(settingsImg, to: dir.appendingPathComponent("settings-\(suffix).png"))
@@ -47,7 +47,17 @@ enum ScreenshotRenderer {
 
     private static func makeMockState() -> MonitorLuxState {
         let state = MonitorLuxState(forPreview: true)
-        state.accessibilityGranted = true
+        state.accessibilityGranted = false
+        state.virtualAudioStatus = VirtualAudioStatus(
+            driverInstalled: true,
+            driverLoaded: true,
+            isBridging: true,
+            targetDisplayID: 1001,
+            targetDeviceName: "ProArt 4K HDR",
+            effectiveMode: .hardwareDDC,
+            volumePercent: 68,
+            isMuted: false
+        )
         state.activeExternalAudioDisplayID = 1001
         state.activeExternalAudioName = "ProArt 4K HDR"
         let info = DisplayInfo(

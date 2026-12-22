@@ -31,8 +31,8 @@ public struct MenuBarPopoverView: View {
                     .padding(.vertical, 16)
             }
 
-            if !state.accessibilityGranted {
-                permissionTipRow
+            if state.shouldSuggestAudioDriverInstall {
+                audioDriverTipRow
             }
 
             Divider()
@@ -185,27 +185,28 @@ public struct MenuBarPopoverView: View {
         )
     }
 
-    private var permissionTipRow: some View {
+    private var audioDriverTipRow: some View {
         HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "keyboard")
-                .font(.system(size: 12))
-                .foregroundStyle(.orange)
+            Image(systemName: "speaker.wave.2.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 1.5) {
-                Text(L10n.t("Enable brightness & audio keys", "开启外屏音量键与防黑屏接管"))
+                Text(L10n.t("Unlock native volume HUD & keys", "解锁系统音量胶囊与 F10–F12"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(L10n.t("After update, toggle off & on in Settings", "升级后若已勾选，请先关闭再重新开启"))
+                Text(L10n.t("Lightweight audio driver · No Accessibility needed", "轻量音频驱动 · 无需高危系统权限"))
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            Button(L10n.t("Grant", "授权")) {
-                state.requestAccessibilityPermission()
+            Button(state.isInstallingAudioDriver ? L10n.t("Installing…", "安装中…") : L10n.t("Enable", "启用")) {
+                state.installAudioDriver()
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .disabled(state.isInstallingAudioDriver)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)

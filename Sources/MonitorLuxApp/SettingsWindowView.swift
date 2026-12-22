@@ -27,12 +27,13 @@ public struct SettingsWindowView: View {
                 advancedForm
             }
         }
-        .frame(width: 490, height: 552)
+        .frame(width: 520, height: 708)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var generalForm: some View {
-        Form {
+        let zh = L10n.preferChinese
+        return Form {
             Section(L10n.t("Brightness & Safety", "亮度与防黑屏")) {
                 Toggle(L10n.t("Launch MonitorLux at login", "开机自动启动 MonitorLux"), isOn: Binding(
                     get: { state.launchAtLogin },
@@ -43,37 +44,93 @@ public struct SettingsWindowView: View {
             }
 
             Section {
-                HStack {
-                    Label(
-                        state.accessibilityGranted
-                            ? L10n.t("Accessibility permission granted", "辅助功能权限已开启")
-                            : L10n.t("Accessibility permission required", "需要辅助功能权限"),
-                        systemImage: state.accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
-                    )
-                    .foregroundStyle(state.accessibilityGranted ? .green : .orange)
-                    Spacer()
-                    if !state.accessibilityGranted {
-                        Button(L10n.t("Grant Access", "前往授权")) {
-                            state.requestAccessibilityPermission()
+                HStack(spacing: 8) {
+                    if state.virtualAudioStatus.driverLoaded {
+                        Label(
+                            state.virtualAudioStatus.isBridging
+                                ? L10n.t("Native audio proxy active (\(state.virtualAudioStatus.targetDeviceName ?? "External"))", "原生虚拟声卡已激活（\(state.virtualAudioStatus.targetDeviceName ?? "外接屏")）")
+                                : L10n.t("Native audio driver ready (zero Accessibility needed)", "原生虚拟声卡已就绪（免系统覆盖权限）"),
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                        Spacer()
+                        Button(state.isInstallingAudioDriver ? L10n.t("Working…", "处理中…") : L10n.t("Uninstall", "卸载")) {
+                            state.uninstallAudioDriver()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(state.isInstallingAudioDriver)
+                    } else {
+                        Label(
+                            L10n.t("Install lightweight driver for native macOS volume HUD & keys", "安装轻量音频驱动，免高危权限解锁原生音量胶囊与 F10–F12"),
+                            systemImage: "speaker.wave.2.circle"
+                        )
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        Spacer()
+                        Button(state.isInstallingAudioDriver ? L10n.t("Installing…", "安装中…") : L10n.t("Install", "一键安装")) {
+                            state.installAudioDriver()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(state.isInstallingAudioDriver)
                     }
                 }
 
-                Toggle(L10n.t("Control brightness keys (F1 / F2)", "接管键盘亮度键（F1 / F2）"), isOn: $state.interceptBrightnessKeys)
-                Toggle(L10n.t("Smart external audio keys (F10 / F11 / F12)", "外接屏播音时自动接管音量键（F10 / F11 / F12）"), isOn: $state.interceptVolumeKeys)
+                if state.virtualAudioStatus.driverLoaded {
+                    Toggle(L10n.t("Auto-enable native volume proxy for external displays", "外接屏播音时自动启用原生音量代理"), isOn: $state.enableVirtualAudioProxy)
+
+                    Picker(L10n.t("Volume Engine", "控音方式"), selection: $state.virtualAudioMode) {
+                        ForEach(VirtualAudioVolumeMode.allCases) { mode in
+                            Text(mode.localizedTitle(preferChinese: zh)).tag(mode)
+                        }
+                    }
+                }
+
+                if let msg = state.audioDriverFeedback {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
             } header: {
-                Text(L10n.t("Media Keys", "键盘接管"))
+                Text(L10n.t("Native External Audio (No System Override Required)", "原生外屏音量（免高危权限）"))
             } footer: {
                 Text(L10n.t(
-                    "Only intercepts volume keys when audio routes to an external display without native volume. Automatically yields back to AirPods or built-in speakers. After updating an ad-hoc build, toggle MonitorLux off and back on in Privacy & Security → Accessibility.",
-                    "仅在音频输出到外接显示器时接管音量键，切回 MacBook 扬声器或耳机后自动归还系统原生控制。覆盖升级版本后若系统设置中已勾选，请先关闭再重新开启 MonitorLux 开关，约 1.5 秒内自动生效。"
+                    "Uses Apple's standard CoreAudio virtual device plug-in to unlock native macOS Control Center sliders, volume pill HUD, and F10/F11/F12 without granting System & App Protection Override. Automatically yields to AirPods or built-in speakers.",
+                    "通过苹果标准 CoreAudio 虚拟声卡解锁系统控制中心滑条、原生顶部音量胶囊与 F10/F11/F12，无需开启「系统与 App 保护覆盖」权限；切回耳机或本机扬声器时自动静默停桥，退出应用自动还原系统音频。"
                 ))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Section {
+                HStack {
+                    Label(
+                        state.accessibilityGranted
+                            ? L10n.t("Key interception active", "高级按键拦截已开启")
+                            : L10n.t("Optional · Clamshell F1/F2 & 0% hard-stop only", "可选 · 仅合盖亮度键与 0% 硬拦截需要"),
+                        systemImage: state.accessibilityGranted ? "checkmark.circle.fill" : "keyboard"
+                    )
+                    .foregroundStyle(state.accessibilityGranted ? .green : .secondary)
+                    .lineLimit(1)
+                    Spacer()
+                    if !state.accessibilityGranted {
+                        Button(L10n.t("Settings…", "前往设置")) {
+                            state.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Toggle(L10n.t("Intercept brightness keys (F1 / F2)", "接管键盘亮度键（F1 / F2）"), isOn: $state.interceptBrightnessKeys)
+                Toggle(L10n.t("Fallback volume key interception (when driver not installed)", "无虚拟声卡时兜底接管音量键（F10–F12）"), isOn: $state.interceptVolumeKeys)
+            } header: {
+                Text(L10n.t("Optional: Advanced Keyboard Interception", "可选：高级按键拦截"))
             }
 
             Section(L10n.t("Maintenance", "维护")) {

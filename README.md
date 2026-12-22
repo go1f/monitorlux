@@ -85,11 +85,12 @@ brew install go1f/tap/monitorlux-cli
 
 Grab the latest universal-ready Apple Silicon `.zip` from [GitHub Releases](https://github.com/go1f/monitorlux/releases/latest), unzip, and drag `MonitorLux.app` into `/Applications`.
 
+> **Zero-Accessibility Native Volume (macOS 27 Friendly):** MonitorLux ships with an optional open-source CoreAudio virtual audio driver (`MonitorLuxAudio.driver`). Click **Enable** in the menu bar popover (or run `monitorlux audio-driver install`) to unlock native macOS Control Center sliders, the native volume pill HUD, and `F10/F11/F12` keys **without** granting macOS 27's scary *System & App Protection Override* (Accessibility) permission.
+>
 > **Note on Ad-Hoc Signing (Open Source Build):** MonitorLux is currently ad-hoc signed without a paid Apple Developer ID certificate. If macOS Gatekeeper warns on first launch, run:
 > ```bash
 > xattr -cr /Applications/MonitorLux.app
 > ```
-> To enable keyboard media key takeover (`F1/F2` brightness & `F10/F11/F12` smart external audio), grant **Accessibility** permission when prompted in **System Settings → Privacy & Security → Accessibility**. After upgrading to a new ad-hoc build, toggle MonitorLux off and back on once to refresh macOS signature trust.
 
 ---
 
@@ -97,7 +98,7 @@ Grab the latest universal-ready Apple Silicon `.zip` from [GitHub Releases](http
 
 - **Apple Control Center Aesthetics**: Crisp light & dark menu bar popover with real-time `nits` / `%` readout, smooth brightness slider, and 1-click ColorSync + HDR preset switcher (`P3` / `sRGB` / `HDR`).
 - **Native Frosted Pill HUD**: Clean top-center macOS capsule HUD for brightness, external volume, mute, and HDR mode handshake — never steals keyboard focus.
-- **Smart External Audio Takeover & Control Center Sound Card**: Automatically intercepts `F10` / `F11` / `F12` *and* reveals a dedicated macOS Control Center-style **Sound** card with 1-click mute whenever macOS routes audio to an external display without native volume control — and automatically yields back when you switch to AirPods, headphones, or MacBook speakers.
+- **Zero-Permission Native External Volume (CoreAudio HAL Proxy)**: Ships with a tiny lock-free `MonitorLuxAudio.driver` plug-in that makes macOS natively unlock Control Center sliders, the native top-pill volume HUD, and `F10`/`F11`/`F12` — **without** requiring Accessibility / System & App Protection Override. Supports both bit-perfect hardware DDC volume sync and universal software gain, and automatically yields to AirPods or built-in speakers.
 - **Multi-Display Brightness Sync + Anti-Blackout Floor**: Optionally syncs MacBook and external display brightness with a safe minimum visible floor.
 - **Zero Telemetry & Tiny Footprint**: Pure Swift, zero third-party runtime dependencies, zero network calls, zero background polling waste (event-driven coalesced DDC queue).
 
