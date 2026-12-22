@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import MonitorLuxCore
 
-let appVersion = "2.0.1"
+let appVersion = "2.0.2"
 let engine = MonitorLuxEngine()
 let rawArgs = Array(CommandLine.arguments.dropFirst())
 

@@ -38,7 +38,7 @@ enum ScreenshotRenderer {
         if let settingsImg = renderOffscreenImage(
             SettingsWindowView(state: mockState),
             width: 490,
-            height: 516,
+            height: 552,
             appearance: .darkAqua
         ) {
             saveNSImageAsPNG(settingsImg, to: dir.appendingPathComponent("settings-\(suffix).png"))
@@ -48,6 +48,7 @@ enum ScreenshotRenderer {
     private static func makeMockState() -> MonitorLuxState {
         let state = MonitorLuxState(forPreview: true)
         state.accessibilityGranted = true
+        state.activeExternalAudioDisplayID = 1001
         state.activeExternalAudioName = "ProArt 4K HDR"
         let info = DisplayInfo(
             id: 1001,

@@ -19,6 +19,9 @@ public struct MenuBarPopoverView: View {
                 ForEach(state.externalDisplays) { disp in
                     externalDisplayCard(disp)
                 }
+                if let audioDisp = state.activeAudioExternalDisplay {
+                    externalAudioCard(audioDisp)
+                }
             } else if state.builtInDisplay != nil {
                 builtInFallbackCard
             } else {
@@ -99,6 +102,53 @@ public struct MenuBarPopoverView: View {
         )
     }
 
+    private func externalAudioCard(_ disp: ExternalDisplayState) -> some View {
+        let volInt = Int(disp.volume.rounded())
+        let iconName: String = {
+            if disp.muted || volInt <= 0 { return "speaker.slash.fill" }
+            if volInt < 34 { return "speaker.wave.1.fill" }
+            if volInt < 67 { return "speaker.wave.2.fill" }
+            return "speaker.wave.3.fill"
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(L10n.t("Sound", "声音"))
+                    .font(.system(size: 13, weight: .semibold))
+                Text(state.activeExternalAudioName ?? disp.info.name)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                SoundMuteReadoutButton(
+                    volumePercent: volInt,
+                    muted: disp.muted
+                ) {
+                    state.toggleExternalMute(for: disp.id, showHUD: false)
+                }
+            }
+
+            NativeControlCenterSlider(
+                value: Binding(
+                    get: { disp.volume / 100.0 },
+                    set: { newRatio in
+                        let pct = Int((max(0.0, min(1.0, newRatio)) * 100.0).rounded())
+                        state.setExternalVolume(displayID: disp.id, percent: pct, showHUD: false)
+                    }
+                ),
+                icon: iconName,
+                dimmed: disp.muted
+            )
+        }
+        .padding(12)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
     private func brightnessReadout(_ disp: ExternalDisplayState) -> String {
         if disp.pipelineMode == .nativeHDRReference, let nits = disp.nits {
             return String(format: "%.0f nits", nits)
@@ -136,14 +186,20 @@ public struct MenuBarPopoverView: View {
     }
 
     private var permissionTipRow: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: "keyboard")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            Text(L10n.t("Enable brightness & audio keys", "开启外屏音量键与防黑屏接管"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .font(.system(size: 12))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(L10n.t("Enable brightness & audio keys", "开启外屏音量键与防黑屏接管"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(L10n.t("After update, toggle off & on in Settings", "升级后若已勾选，请先关闭再重新开启"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Spacer(minLength: 4)
             Button(L10n.t("Grant", "授权")) {
                 state.requestAccessibilityPermission()
@@ -199,6 +255,7 @@ public struct MenuBarPopoverView: View {
 public struct NativeControlCenterSlider: View {
     @Binding var value: Double
     let icon: String
+    var dimmed: Bool = false
 
     public var body: some View {
         let height: CGFloat = 24
@@ -217,19 +274,19 @@ public struct NativeControlCenterSlider: View {
                     )
 
                 Capsule()
-                    .fill(Color.white.opacity(0.94))
+                    .fill(dimmed ? Color.white.opacity(0.36) : Color.white.opacity(0.94))
                     .frame(width: fillW)
 
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.black.opacity(0.50))
-                    .frame(width: height, height: height)
-
                 Circle()
-                    .fill(Color.white)
+                    .fill(dimmed ? Color.white.opacity(0.75) : Color.white)
                     .shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.5)
                     .frame(width: knob, height: knob)
                     .offset(x: max(1, min(w - knob - 1, fillW - knob - 1)))
+
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(dimmed ? Color.black.opacity(0.42) : Color.black.opacity(0.52))
+                    .frame(width: height, height: height)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -241,6 +298,40 @@ public struct NativeControlCenterSlider: View {
             )
         }
         .frame(height: height)
+    }
+}
+
+private struct SoundMuteReadoutButton: View {
+    let volumePercent: Int
+    let muted: Bool
+    let action: () -> Void
+
+    @ObservedObject private var hoverModel = HoverFlag()
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if muted {
+                    Image(systemName: "speaker.slash.fill")
+                        .font(.system(size: 10))
+                }
+                Text(muted ? L10n.t("Muted", "静音") : "\(volumePercent)%")
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            }
+            .foregroundStyle(muted ? .orange : (hoverModel.isHovered ? .primary : .secondary))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                hoverModel.isHovered ? Color.primary.opacity(0.09) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .padding(.trailing, -5)
+            .lineLimit(1)
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help(muted ? L10n.t("Click to unmute", "点击取消静音") : L10n.t("Click to mute", "点击静音"))
+        .onHover { hoverModel.isHovered = $0 }
     }
 }
 

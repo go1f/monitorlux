@@ -89,7 +89,7 @@ Grab the latest universal-ready Apple Silicon `.zip` from [GitHub Releases](http
 > ```bash
 > xattr -cr /Applications/MonitorLux.app
 > ```
-> To enable keyboard media key takeover (`F1/F2` brightness & `F10/F11/F12` smart external audio), grant **Accessibility** permission when prompted in **System Settings → Privacy & Security → Accessibility**.
+> To enable keyboard media key takeover (`F1/F2` brightness & `F10/F11/F12` smart external audio), grant **Accessibility** permission when prompted in **System Settings → Privacy & Security → Accessibility**. After upgrading to a new ad-hoc build, toggle MonitorLux off and back on once to refresh macOS signature trust.
 
 ---
 
@@ -97,7 +97,7 @@ Grab the latest universal-ready Apple Silicon `.zip` from [GitHub Releases](http
 
 - **Apple Control Center Aesthetics**: Crisp light & dark menu bar popover with real-time `nits` / `%` readout, smooth brightness slider, and 1-click ColorSync + HDR preset switcher (`P3` / `sRGB` / `HDR`).
 - **Native Frosted Pill HUD**: Clean top-center macOS capsule HUD for brightness, external volume, mute, and HDR mode handshake — never steals keyboard focus.
-- **Smart External Audio Takeover**: Automatically intercepts `F10` / `F11` / `F12` *only* when macOS routes audio to an external display without native volume control, and instantly hands keys back when you switch to AirPods, headphones, or MacBook speakers.
+- **Smart External Audio Takeover & Control Center Sound Card**: Automatically intercepts `F10` / `F11` / `F12` *and* reveals a dedicated macOS Control Center-style **Sound** card with 1-click mute whenever macOS routes audio to an external display without native volume control — and automatically yields back when you switch to AirPods, headphones, or MacBook speakers.
 - **Multi-Display Brightness Sync + Anti-Blackout Floor**: Optionally syncs MacBook and external display brightness with a safe minimum visible floor.
 - **Zero Telemetry & Tiny Footprint**: Pure Swift, zero third-party runtime dependencies, zero network calls, zero background polling waste (event-driven coalesced DDC queue).
 

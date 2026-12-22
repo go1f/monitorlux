@@ -69,6 +69,7 @@ public final class MonitorLuxState: ObservableObject {
     @Published public var hasConflictingController: Bool = false
     @Published public var hasResidualGamma: Bool = false
     @Published public var accessibilityGranted: Bool = false
+    @Published public var activeExternalAudioDisplayID: CGDirectDisplayID? = nil
     @Published public var activeExternalAudioName: String? = nil
     @Published public var selectedSettingsTab: Int = 0
     @Published public var selectedAdvancedDisplayID: CGDirectDisplayID = 0
@@ -81,6 +82,7 @@ public final class MonitorLuxState: ObservableObject {
     private var lastObservedBuiltInRaw: Float = -1
     private var suppressFollowerUntil: Date = .distantPast
     private var lastDDCSyncDate: Date = .distantPast
+    private var lastLocalVolumeWriteDate: Date = .distantPast
     private var isSyncingDDC = false
 
     private final class AudioRoutingCache: @unchecked Sendable {
@@ -104,6 +106,12 @@ public final class MonitorLuxState: ObservableObject {
             lock.lock()
             externalAudioDisplayID = id
             lock.unlock()
+        }
+
+        func currentExternalAudioDisplayID() -> CGDirectDisplayID? {
+            lock.lock()
+            defer { lock.unlock() }
+            return externalAudioDisplayID
         }
 
         func hasExternalAudio() -> Bool {
@@ -177,7 +185,7 @@ public final class MonitorLuxState: ObservableObject {
         let displays = audioCache.currentDisplays()
         let extAudioID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays)
         let audioName: String?
-        if let audioOut = AudioOutputDetector.currentDefaultOutput(), audioOut.isExternalDisplayWithoutNativeVolume {
+        if extAudioID != nil, let audioOut = AudioOutputDetector.currentDefaultOutput() {
             audioName = audioOut.name
         } else {
             audioName = nil
@@ -185,8 +193,15 @@ public final class MonitorLuxState: ObservableObject {
 
         audioCache.setExternalAudioDisplayID(extAudioID)
         DispatchQueue.main.async { [weak self] in
+            self?.activeExternalAudioDisplayID = extAudioID
             self?.activeExternalAudioName = audioName
         }
+    }
+
+    /// 当前正作为系统音频输出的外接显示器（macOS 原生控制中心在此状态下无可用音量滑块）
+    public var activeAudioExternalDisplay: ExternalDisplayState? {
+        guard let targetID = activeExternalAudioDisplayID else { return nil }
+        return externalDisplays.first(where: { $0.id == targetID })
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
@@ -199,10 +214,13 @@ public final class MonitorLuxState: ObservableObject {
     public func refreshDisplays(syncDDCIfStale: Bool = true) {
         MonitorProfileRegistry.shared.reload()
         hasConflictingController = DisplayBridge.runningConflictingDisplayController() != nil
-        if HotkeyManager.isAccessibilityTrusted(prompt: false) && !hotkeys.isListening {
+        let trusted = HotkeyManager.isAccessibilityTrusted(prompt: false)
+        if trusted && !hotkeys.isListening {
             _ = hotkeys.start(promptPermission: false)
+        } else if !trusted && hotkeys.isListening {
+            hotkeys.stop()
         }
-        accessibilityGranted = hotkeys.isListening
+        accessibilityGranted = trusted && hotkeys.isListening
         if !accessibilityGranted {
             startPermissionWatcherIfNeeded()
         }
@@ -276,8 +294,8 @@ public final class MonitorLuxState: ObservableObject {
                 guard let ch = self.engine.ddcPool.channel(for: disp.id), ch.isAvailableFast else { continue }
                 _ = ch.settleSync()
                 let hwBri = (try? ch.readSync(code: MonitorVCP.brightness, via99: false, retries: 2)).map { Int($0.current) }
-                let vol = (try? ch.readSync(code: MonitorVCP.volumePlain, via99: false, retries: 2)).map { Int($0.current) }
-                let muteRaw = (try? ch.readSync(code: MonitorVCP.audioMutePlain, via99: false, retries: 2))?.current
+                let vol = (try? ch.readSync(code: MonitorVCP.volumePlain, via99: false, retries: 3)).map { Int($0.current) }
+                let muteRaw = (try? ch.readSync(code: MonitorVCP.audioMutePlain, via99: false, retries: 3))?.current
                 let isMuted: Bool? = muteRaw.map { $0 == ch.profile.ddc.muteValue }
                 let contrast = (try? ch.readSync(code: MonitorVCP.contrast, via99: false, retries: 2)).map { Int($0.current) }
 
@@ -308,8 +326,11 @@ public final class MonitorLuxState: ObservableObject {
                             deepDimming: true
                         )
                     }
-                    if let v = item.2 { self.externalDisplays[idx].volume = Double(v) }
-                    if let m = item.3 { self.externalDisplays[idx].muted = m }
+                    let allowVolumeSync = Date().timeIntervalSince(self.lastLocalVolumeWriteDate) > 3.0
+                    if allowVolumeSync {
+                        if let v = item.2 { self.externalDisplays[idx].volume = Double(v) }
+                        if let m = item.3 { self.externalDisplays[idx].muted = m }
+                    }
                     if let c = item.4 { self.externalDisplays[idx].hardwareContrast = c }
                     if let g = item.5 { self.externalDisplays[idx].mstarGamma = g }
                     if let h = item.6 { self.externalDisplays[idx].mstarHDRMode = h }
@@ -455,52 +476,69 @@ public final class MonitorLuxState: ObservableObject {
         return "speaker.wave.3.fill"
     }
 
+    public func setExternalVolume(displayID: CGDirectDisplayID, percent: Int, showHUD: Bool = false) {
+        guard let idx = externalDisplays.firstIndex(where: { $0.id == displayID }) else { return }
+        let clamped = max(0, min(100, percent))
+        lastLocalVolumeWriteDate = Date()
+        externalDisplays[idx].volume = Double(clamped)
+        if clamped > 0 && externalDisplays[idx].muted {
+            externalDisplays[idx].muted = false
+            if let ch = engine.ddcPool.channel(for: displayID) {
+                ch.writeAsync(code: MonitorVCP.audioMutePlain, value: ch.profile.ddc.unmuteValue, via99: false, verify: false)
+            }
+        }
+        engine.setVolume(for: displayID, percent: clamped)
+        if showHUD {
+            hud.showMeter(
+                icon: speakerIcon(for: clamped, muted: false),
+                valueText: "\(clamped)%",
+                progress: Double(clamped) / 100.0,
+                dimmed: clamped == 0,
+                targetDisplayID: displayID
+            )
+        }
+    }
+
     public func stepExternalVolume(delta: Int) {
         let displays = audioCache.currentDisplays()
 
-        guard let targetID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays) ?? externalDisplays.first?.id,
+        guard let targetID = audioCache.currentExternalAudioDisplayID()
+            ?? AudioOutputDetector.activeExternalAudioDisplayID(among: displays)
+            ?? externalDisplays.first?.id,
               let idx = externalDisplays.firstIndex(where: { $0.id == targetID }) else {
             return
         }
         let nextVol = max(0, min(100, Int(externalDisplays[idx].volume.rounded()) + delta))
-        externalDisplays[idx].volume = Double(nextVol)
-        if nextVol > 0 && externalDisplays[idx].muted {
-            externalDisplays[idx].muted = false
-            if let ch = engine.ddcPool.channel(for: targetID) {
-                ch.writeAsync(code: MonitorVCP.audioMutePlain, value: ch.profile.ddc.unmuteValue, via99: false, verify: false)
-            }
-        }
-        engine.setVolume(for: targetID, percent: nextVol)
-        hud.showMeter(
-            icon: speakerIcon(for: nextVol, muted: false),
-            valueText: "\(nextVol)%",
-            progress: Double(nextVol) / 100.0,
-            dimmed: nextVol == 0,
-            targetDisplayID: targetID
-        )
+        setExternalVolume(displayID: targetID, percent: nextVol, showHUD: true)
     }
 
-    public func toggleExternalMute() {
+    public func toggleExternalMute(for displayID: CGDirectDisplayID? = nil, showHUD: Bool = true) {
         let displays = audioCache.currentDisplays()
 
-        guard let targetID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays) ?? externalDisplays.first?.id,
+        guard let targetID = displayID
+            ?? audioCache.currentExternalAudioDisplayID()
+            ?? AudioOutputDetector.activeExternalAudioDisplayID(among: displays)
+            ?? externalDisplays.first?.id,
               let idx = externalDisplays.firstIndex(where: { $0.id == targetID }) else {
             return
         }
+        lastLocalVolumeWriteDate = Date()
         let nextMuted = !externalDisplays[idx].muted
         externalDisplays[idx].muted = nextMuted
         if let ch = engine.ddcPool.channel(for: targetID) {
             let val = nextMuted ? ch.profile.ddc.muteValue : ch.profile.ddc.unmuteValue
             ch.writeAsync(code: MonitorVCP.audioMutePlain, value: val, via99: false, verify: false)
         }
-        let curVol = Int(externalDisplays[idx].volume.rounded())
-        hud.showMeter(
-            icon: speakerIcon(for: curVol, muted: nextMuted),
-            valueText: nextMuted ? L10n.t("Muted", "静音") : "\(curVol)%",
-            progress: nextMuted ? 0 : Double(curVol) / 100.0,
-            dimmed: nextMuted,
-            targetDisplayID: targetID
-        )
+        if showHUD {
+            let curVol = Int(externalDisplays[idx].volume.rounded())
+            hud.showMeter(
+                icon: speakerIcon(for: curVol, muted: nextMuted),
+                valueText: nextMuted ? L10n.t("Muted", "静音") : "\(curVol)%",
+                progress: nextMuted ? 0 : Double(curVol) / 100.0,
+                dimmed: nextMuted,
+                targetDisplayID: targetID
+            )
+        }
     }
 
     // MARK: - 模式切换

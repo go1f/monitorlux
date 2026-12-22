@@ -208,23 +208,30 @@ public final class HotkeyManager: @unchecked Sendable {
             return false
         }
 
-        // 监听 NX_SYSDEFINED (14, 媒体功能键) 及 keyDown/keyUp (拦截部分键盘的硬件亮度虚拟键码 144/145)
-        let mask: CGEventMask = (1 << 14)
+        // 优先同时监听 NX_SYSDEFINED (14, 媒体功能键) 与 keyDown/keyUp (拦截部分键盘的硬件亮度虚拟键码 144/145)；
+        // 若系统策略拒绝附带 keyDown/keyUp，则自动降级为纯 NX_SYSDEFINED 媒体键监听，确保 F1/F2/F10/F11/F12 永不失效。
+        let primaryMask: CGEventMask = (1 << 14)
             | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
+        let fallbackMask: CGEventMask = (1 << 14)
         let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, cgEvent, refcon in
-                guard let refcon else { return Unmanaged.passUnretained(cgEvent) }
-                let mgr = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
-                return mgr.handleEvent(type: type, cgEvent: cgEvent)
-            },
-            userInfo: refcon
-        ) else {
+
+        func createTap(mask: CGEventMask) -> CFMachPort? {
+            CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, cgEvent, refcon in
+                    guard let refcon else { return Unmanaged.passUnretained(cgEvent) }
+                    let mgr = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
+                    return mgr.handleEvent(type: type, cgEvent: cgEvent)
+                },
+                userInfo: refcon
+            )
+        }
+
+        guard let tap = createTap(mask: primaryMask) ?? createTap(mask: fallbackMask) else {
             isListening = false
             return false
         }

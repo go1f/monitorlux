@@ -27,7 +27,7 @@ public struct SettingsWindowView: View {
                 advancedForm
             }
         }
-        .frame(width: 490, height: 516)
+        .frame(width: 490, height: 552)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -67,11 +67,12 @@ public struct SettingsWindowView: View {
                 Text(L10n.t("Media Keys", "键盘接管"))
             } footer: {
                 Text(L10n.t(
-                    "Only intercepts volume keys when audio routes to an external display without native volume. Automatically yields back to AirPods or built-in speakers.",
-                    "仅在音频输出到外接显示器时接管音量键，切回 MacBook 扬声器或耳机后自动归还系统原生控制。"
+                    "Only intercepts volume keys when audio routes to an external display without native volume. Automatically yields back to AirPods or built-in speakers. After updating an ad-hoc build, toggle MonitorLux off and back on in Privacy & Security → Accessibility.",
+                    "仅在音频输出到外接显示器时接管音量键，切回 MacBook 扬声器或耳机后自动归还系统原生控制。覆盖升级版本后若系统设置中已勾选，请先关闭再重新开启 MonitorLux 开关，约 1.5 秒内自动生效。"
                 ))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -130,6 +131,36 @@ public struct SettingsWindowView: View {
                         )) {
                             ForEach(MonitorInputSource.allCases) { s in
                                 Text(s.localizedName(preferChinese: zh)).tag(s)
+                            }
+                        }
+
+                        LabeledContent(L10n.t("Hardware Volume", "硬件音量")) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    state.toggleExternalMute(for: disp.id, showHUD: false)
+                                } label: {
+                                    Image(systemName: disp.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(disp.muted ? .orange : .secondary)
+                                        .frame(width: 18)
+                                }
+                                .buttonStyle(.plain)
+                                .help(disp.muted ? L10n.t("Unmute", "取消静音") : L10n.t("Mute", "静音"))
+
+                                Slider(
+                                    value: Binding(
+                                        get: { disp.volume },
+                                        set: { state.setExternalVolume(displayID: disp.id, percent: Int($0.rounded()), showHUD: false) }
+                                    ),
+                                    in: 0...100,
+                                    step: 1
+                                )
+                                .frame(width: 126)
+
+                                Text(disp.muted ? L10n.t("Muted", "静音") : "\(Int(disp.volume.rounded()))%")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(disp.muted ? .orange : .secondary)
+                                    .frame(width: 38, alignment: .trailing)
                             }
                         }
 
@@ -197,10 +228,21 @@ public struct SettingsWindowView: View {
                             }
                         }
                         LabeledContent(L10n.t("Gamma Table", "色彩曲线状态")) {
-                            Text(disp.info.hasResidualGammaDimming
-                                ? L10n.t("Residual dimming detected", "存在残留软件压暗")
-                                : L10n.t("Clean 1:1", "纯净 1:1"))
-                                .foregroundStyle(disp.info.hasResidualGammaDimming ? .orange : .secondary)
+                            let isOwnDeepDim = !disp.info.isHDREnabled
+                                && disp.sliderBrightness < BrightnessCurve.sdrHardwareSplit
+                                && disp.info.hasResidualGammaDimming
+                            if isOwnDeepDim {
+                                Text(L10n.t(
+                                    "Deep-dim LUT (\(Int((disp.info.gammaScaleMax * 100).rounded()))%)",
+                                    "暗室扩展 (\(Int((disp.info.gammaScaleMax * 100).rounded()))%)"
+                                ))
+                                .foregroundStyle(.secondary)
+                            } else {
+                                Text(disp.info.hasResidualGammaDimming
+                                    ? L10n.t("Residual dimming detected", "存在残留软件压暗")
+                                    : L10n.t("Clean 1:1", "纯净 1:1"))
+                                    .foregroundStyle(disp.info.hasResidualGammaDimming ? .orange : .secondary)
+                            }
                         }
                     }
                 }

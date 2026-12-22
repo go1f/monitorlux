@@ -85,21 +85,37 @@ public enum AudioOutputDetector {
 
     /// 如果当前音频输出到不可原生调音量的外接显示器，返回匹配到的外接 DisplayID；否则返回 nil（放行给系统原生）
     public static func activeExternalAudioDisplayID(among displays: [DisplayInfo]) -> CGDirectDisplayID? {
-        guard let output = currentDefaultOutput(), output.isExternalDisplayWithoutNativeVolume else {
+        guard let output = currentDefaultOutput(), !output.nativeVolumeSettable else {
             return nil
         }
         let externals = displays.filter { !$0.isBuiltIn }
         guard !externals.isEmpty else { return nil }
 
-        // 1. 优先精确匹配音频设备名与显示器 EDID 名称（如 "P275MV MAX" / "U27U2D"）
-        if let exact = externals.first(where: {
-            !output.name.isEmpty && (
-                $0.name.localizedCaseInsensitiveContains(output.name)
-                || output.name.localizedCaseInsensitiveContains($0.name)
-            )
-        }) {
+        // 排除本机扬声器、蓝牙耳机、AirPlay 等非显示器音频传输通道
+        let excludedTransports: Set<UInt32> = [
+            kAudioDeviceTransportTypeBuiltIn,
+            kAudioDeviceTransportTypeBluetooth,
+            kAudioDeviceTransportTypeBluetoothLE,
+            kAudioDeviceTransportTypeAirPlay
+        ]
+        if excludedTransports.contains(output.transportType) {
+            return nil
+        }
+
+        // 1. 优先精确匹配音频设备名与显示器 EDID 名称（如 "P275MV MAX" / "U27U2D"），兼容拓展坞上报非标准传输类型
+        if !output.name.isEmpty,
+           let exact = externals.first(where: {
+               $0.name.localizedCaseInsensitiveContains(output.name)
+                   || output.name.localizedCaseInsensitiveContains($0.name)
+                   || $0.friendlyName().localizedCaseInsensitiveContains(output.name)
+           }) {
             return exact.id
         }
+
+        guard output.isExternalDisplayWithoutNativeVolume else {
+            return nil
+        }
+
         // 2. 单外接屏直接命中
         if externals.count == 1 {
             return externals[0].id

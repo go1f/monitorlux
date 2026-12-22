@@ -107,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 490, height: 516),
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 552),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
