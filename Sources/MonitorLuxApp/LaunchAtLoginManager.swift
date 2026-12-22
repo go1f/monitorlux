@@ -3,7 +3,8 @@ import ServiceManagement
 
 /// 开机自启管理器：优先使用 macOS 原生 SMAppService.mainApp，若受签名限制则自动回退到自明 LaunchAgent
 public enum LaunchAtLoginManager {
-    public static let agentLabel = "io.github.go1f.lumabar-display-control"
+    public static let agentLabel = "io.github.go1f.monitorlux-display-control"
+    private static let legacyLumaBarLabel = "io.github.go1f.lumabar-display-control"
 
     public static var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -18,10 +19,11 @@ public enum LaunchAtLoginManager {
         return FileManager.default.fileExists(atPath: launchAgentURL.path)
     }
 
-    /// 首次启动自动开启开机自启；之后尊重用户在设置中的手动开关
+    /// 首次启动自动开启开机自启；并清理可能残留的旧版 LumaBar LaunchAgent
     @discardableResult
     public static func ensureDefaultEnabledIfFirstLaunch() -> Bool {
-        let key = "launchAtLoginInitializedV1"
+        cleanupLegacyLaunchAgent()
+        let key = "monitorlux.launchAtLoginInitializedV1"
         let ud = UserDefaults.standard
         if !ud.bool(forKey: key) {
             ud.set(true, forKey: key)
@@ -32,15 +34,10 @@ public enum LaunchAtLoginManager {
 
     @discardableResult
     public static func setEnabled(_ enabled: Bool) -> Bool {
-        if enabled {
-            return enable()
-        } else {
-            return disable()
-        }
+        enabled ? enable() : disable()
     }
 
     private static func enable() -> Bool {
-        // 1. 优先尝试 macOS 原生 SMAppService.mainApp（仅当已安装在 /Applications 或标准 .app 包内）
         let appPath = Bundle.main.bundlePath
         if appPath.hasSuffix(".app") {
             do {
@@ -52,11 +49,9 @@ public enum LaunchAtLoginManager {
                     return true
                 }
             } catch {
-                // ad-hoc 签名或受限时无缝回退到自明 LaunchAgent
+                // ad-hoc 签名受限时回退自明 LaunchAgent
             }
         }
-
-        // 2. 兜底自明 LaunchAgent（ProgramArguments[0] 直接指向 LumaBar 可执行文件，无 shell 包装）
         return installLaunchAgentPlist()
     }
 
@@ -67,7 +62,7 @@ public enum LaunchAtLoginManager {
     }
 
     private static func preferredExecutablePath() -> String {
-        let installedExec = "/Applications/LumaBar.app/Contents/MacOS/LumaBar"
+        let installedExec = "/Applications/MonitorLux.app/Contents/MacOS/MonitorLux"
         if FileManager.default.isExecutableFile(atPath: installedExec) {
             return installedExec
         }
@@ -88,7 +83,6 @@ public enum LaunchAtLoginManager {
             ]
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: launchAgentURL, options: .atomic)
-            // 先清理旧注册（若有），但不立即 kickstart 避免与当前进程冲突
             let uid = getuid()
             _ = runLaunchctl(["bootout", "gui/\(uid)/\(agentLabel)"])
             _ = runLaunchctl(["bootstrap", "gui/\(uid)", launchAgentURL.path])
@@ -104,6 +98,16 @@ public enum LaunchAtLoginManager {
             _ = runLaunchctl(["bootout", "gui/\(uid)/\(agentLabel)"])
             try? FileManager.default.removeItem(at: launchAgentURL)
         }
+    }
+
+    private static func cleanupLegacyLaunchAgent() {
+        let legacyURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents")
+            .appendingPathComponent("\(legacyLumaBarLabel).plist")
+        guard FileManager.default.fileExists(atPath: legacyURL.path) else { return }
+        let uid = getuid()
+        _ = runLaunchctl(["bootout", "gui/\(uid)/\(legacyLumaBarLabel)"])
+        try? FileManager.default.removeItem(at: legacyURL)
     }
 
     @discardableResult

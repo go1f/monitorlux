@@ -1,14 +1,14 @@
 import AppKit
 import SwiftUI
 import CoreGraphics
-import LumaCore
+import MonitorLuxCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var settingsWindow: NSWindow?
-    private let state = LumaState()
+    private let state = MonitorLuxState()
     private var outsideClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var reconfigDebounce: DispatchWorkItem?
@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-            button.image = NSImage(systemSymbolName: "sun.max", accessibilityDescription: "LumaBar")?.withSymbolConfiguration(cfg)
+            button.image = NSImage(systemSymbolName: "sun.max", accessibilityDescription: "MonitorLux")?.withSymbolConfiguration(cfg)
             button.image?.isTemplate = true
             button.action = #selector(togglePopover(_:))
             button.target = self
@@ -70,7 +70,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, self.popover.isShown else { return }
             self.closePopover()
         }
-        // 让菜单底部的 ⌘, 和 ⌘Q 真正生效
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -108,12 +107,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 470, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 516),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "LumaBar 设置"
+        window.title = L10n.t("MonitorLux Settings", "MonitorLux 设置")
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self

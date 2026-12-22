@@ -2,18 +2,18 @@
 import PackageDescription
 
 let package = Package(
-    name: "LumaBar",
+    name: "MonitorLux",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .library(name: "LumaCore", targets: ["LumaCore"]),
-        .executable(name: "LumaBar", targets: ["LumaBarApp"]),
-        .executable(name: "luma-cli", targets: ["luma-cli"])
+        .library(name: "MonitorLuxCore", targets: ["MonitorLuxCore"]),
+        .executable(name: "MonitorLux", targets: ["MonitorLuxApp"]),
+        .executable(name: "monitorlux-cli", targets: ["MonitorLuxCLI"])
     ],
     targets: [
         .target(
-            name: "LumaCore",
+            name: "MonitorLuxCore",
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreGraphics"),
@@ -23,8 +23,8 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "LumaBarApp",
-            dependencies: ["LumaCore"],
+            name: "MonitorLuxApp",
+            dependencies: ["MonitorLuxCore"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
@@ -35,12 +35,12 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "luma-cli",
-            dependencies: ["LumaCore"]
+            name: "MonitorLuxCLI",
+            dependencies: ["MonitorLuxCore"]
         ),
         .testTarget(
-            name: "LumaCoreTests",
-            dependencies: ["LumaCore"]
+            name: "MonitorLuxCoreTests",
+            dependencies: ["MonitorLuxCore"]
         )
     ]
 )

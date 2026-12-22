@@ -65,7 +65,6 @@ public enum BrightnessCurve {
 }
 
 /// 线程安全、零死锁的高频写入合并器（专治滑块快速拖动 I2C 积压与重入崩溃）
-/// 设计保证：stateLock 仅用于微秒级读写 pending 字典，绝对不在持锁期间执行任何 I/O 或同步派发
 public final class CoalescedWorker<Key: Hashable & Sendable, Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private let ioQueue: DispatchQueue
@@ -109,8 +108,8 @@ public final class CoalescedWorker<Key: Hashable & Sendable, Value: Sendable>: @
     }
 }
 
-/// 多屏统一亮度、色彩与场景核心引擎
-public final class LumaEngine: @unchecked Sendable {
+/// MonitorLux 多屏统一亮度、音量、输入源与色彩预设引擎
+public final class MonitorLuxEngine: @unchecked Sendable {
     public let bridge: DisplayBridge
     public let ddcPool: DDCChannelPool
 
@@ -119,18 +118,33 @@ public final class LumaEngine: @unchecked Sendable {
 
     private struct WriteKey: Hashable, Sendable {
         let displayID: CGDirectDisplayID
-        let kind: Int // 0 = brightness, 1 = volume
+        let kind: Int // 0 = brightness, 1 = volume, 2 = contrast
     }
 
     private lazy var ddcWriter: CoalescedWorker<WriteKey, Int> = CoalescedWorker(
-        label: "com.lumabar.coalesced.ddc"
+        label: "io.github.go1f.monitorlux.coalesced.ddc"
     ) { [weak self] key, value in
         guard let self, let channel = self.ddcPool.channel(for: key.displayID) else { return }
-        if key.kind == 0 {
-            let via99 = channel.profile.usesTitan99Protocol
-            try? channel.writeSync(code: MonitorVCP.brightness, value: UInt16(max(0, min(100, value))), via99: via99, verify: false)
-        } else if key.kind == 1 {
-            try? channel.writeSync(code: MonitorVCP.volumePlain, value: UInt16(max(0, min(100, value))), via99: false, verify: false)
+        let clamped = UInt16(max(0, min(100, value)))
+        switch key.kind {
+        case 0:
+            try? channel.writeSync(
+                code: MonitorVCP.brightness,
+                value: clamped,
+                via99: channel.profile.usesMstar99Protocol,
+                verify: false
+            )
+        case 1:
+            try? channel.writeSync(code: MonitorVCP.volumePlain, value: clamped, via99: false, verify: false)
+        case 2:
+            try? channel.writeSync(
+                code: MonitorVCP.contrast,
+                value: clamped,
+                via99: channel.profile.usesMstar99Protocol,
+                verify: false
+            )
+        default:
+            break
         }
     }
 
@@ -154,7 +168,11 @@ public final class LumaEngine: @unchecked Sendable {
 
     /// 零阻塞设置任意显示器亮度（主线程安全，绝不卡顿不死锁）
     @discardableResult
-    public func setBrightness(for display: DisplayInfo, slider: Double, clearGammaIfNeeded: Bool = false) -> (mode: BrightnessPipelineMode, hardwarePercent: Int?) {
+    public func setBrightness(
+        for display: DisplayInfo,
+        slider: Double,
+        clearGammaIfNeeded: Bool = false
+    ) -> (mode: BrightnessPipelineMode, hardwarePercent: Int?) {
         let clamped = max(0.0, min(1.0, slider))
         let mode = activePipeline(for: display)
 
@@ -176,7 +194,11 @@ public final class LumaEngine: @unchecked Sendable {
             if clearGammaIfNeeded {
                 bridge.restoreCleanGamma()
             }
-            let hw = BrightnessCurve.sliderToHardwareDDC(clamped, perceptual: usePerceptualSDRCurve, preventBlackout: preventBuiltInBlackout)
+            let hw = BrightnessCurve.sliderToHardwareDDC(
+                clamped,
+                perceptual: usePerceptualSDRCurve,
+                preventBlackout: preventBuiltInBlackout
+            )
             ddcWriter.submit(key: WriteKey(displayID: display.id, kind: 0), value: hw)
             return (.hardwareDDC, hw)
         }
@@ -187,7 +209,30 @@ public final class LumaEngine: @unchecked Sendable {
         ddcWriter.submit(key: WriteKey(displayID: displayID, kind: 1), value: max(0, min(100, percent)))
     }
 
-    /// 后台执行一键色彩场景切换（联动 HDR + ColorSync ICC + 硬件私有/标准 OSD + 舒适亮度）
+    /// 零阻塞设置外接屏对比度
+    public func setContrast(for displayID: CGDirectDisplayID, percent: Int) {
+        ddcWriter.submit(key: WriteKey(displayID: displayID, kind: 2), value: max(0, min(100, percent)))
+    }
+
+    /// 切换外接屏视频输入源（软 KVM）
+    public func setInputSource(_ input: MonitorInputSource, for displayID: CGDirectDisplayID, sync: Bool = false) {
+        guard let ch = ddcPool.channel(for: displayID) else { return }
+        if ch.profile.usesMstar99Protocol {
+            if sync {
+                try? ch.writeSync(code: MonitorVCP.mstarInput99, value: input.mstar99Value, via99: true, verify: false)
+            } else {
+                ch.writeAsync(code: MonitorVCP.mstarInput99, value: input.mstar99Value, via99: true, verify: false)
+            }
+        } else if let mccs = input.mccsValue {
+            if sync {
+                try? ch.writeSync(code: MonitorVCP.inputSourcePlain, value: mccs, via99: false, verify: false)
+            } else {
+                ch.writeAsync(code: MonitorVCP.inputSourcePlain, value: mccs, via99: false, verify: false)
+            }
+        }
+    }
+
+    /// 后台执行一键色彩场景切换（数据驱动：联动 HDR + ColorSync ICC + 社区 JSON 硬件 VCP 步骤 + 舒适亮度）
     public func applyPreset(_ preset: ColorModePreset, on display: DisplayInfo) {
         bridge.restoreCleanGamma()
 
@@ -204,10 +249,17 @@ public final class LumaEngine: @unchecked Sendable {
 
         if let ch = ddcPool.channel(for: display.id), ch.isAvailableFast {
             _ = ch.settleSync()
-            if ch.profile.usesTitan99Protocol {
-                applyTitanHardwarePreset(preset, channel: ch)
-            } else if let ct = preset.mccsColorTemp, !preset.macHDREnabled {
-                try? ch.writeSync(code: MonitorVCP.colorTemp, value: ct, via99: false, verify: false)
+            for step in preset.vcpWrites {
+                guard let code = step.parsedCode else { continue }
+                try? ch.writeSync(
+                    code: code,
+                    value: step.value,
+                    via99: step.via99 && ch.profile.usesMstar99Protocol,
+                    verify: step.verify
+                )
+                if step.delayMs > 0 {
+                    Thread.sleep(forTimeInterval: Double(step.delayMs) / 1000.0)
+                }
             }
         }
 
@@ -217,40 +269,19 @@ public final class LumaEngine: @unchecked Sendable {
                 let ds = BrightnessCurve.sliderToNativeHDR(targetSlider)
                 bridge.setNativeBrightness(displayID: display.id, value: ds)
             } else if let ch = ddcPool.channel(for: display.id), ch.isAvailableFast {
-                let hw = BrightnessCurve.sliderToHardwareDDC(targetSlider, perceptual: usePerceptualSDRCurve)
-                try? ch.writeSync(code: MonitorVCP.brightness, value: UInt16(hw), via99: ch.profile.usesTitan99Protocol, verify: true)
+                let hw = BrightnessCurve.sliderToHardwareDDC(
+                    targetSlider,
+                    perceptual: usePerceptualSDRCurve,
+                    preventBlackout: preventBuiltInBlackout
+                )
+                try? ch.writeSync(
+                    code: MonitorVCP.brightness,
+                    value: UInt16(hw),
+                    via99: ch.profile.usesMstar99Protocol,
+                    verify: true
+                )
             }
         }
         bridge.restoreCleanGamma()
-    }
-
-    private func applyTitanHardwarePreset(_ preset: ColorModePreset, channel: DDCChannel) {
-        if preset.macHDREnabled {
-            if let hdr = preset.titanHDRMode {
-                try? channel.writeSync(code: MonitorVCP.titanHDRMode, value: hdr.rawValue, via99: true, verify: true)
-                Thread.sleep(forTimeInterval: 0.2)
-            }
-            if let ld = preset.titanLocalDimming {
-                try? channel.writeSync(code: MonitorVCP.titanLocalDimming, value: ld.rawValue, via99: true, verify: true)
-            }
-        } else {
-            if let hdr = preset.titanHDRMode {
-                try? channel.writeSync(code: MonitorVCP.titanHDRMode, value: hdr.rawValue, via99: true, verify: false)
-                Thread.sleep(forTimeInterval: 0.15)
-            }
-            if let pm = preset.titanPictureMode {
-                try? channel.writeSync(code: MonitorVCP.titanPictureMode, value: pm.rawValue, via99: true, verify: true)
-                Thread.sleep(forTimeInterval: 0.3)
-            }
-            if let ld = preset.titanLocalDimming {
-                try? channel.writeSync(code: MonitorVCP.titanLocalDimming, value: ld.rawValue, via99: true, verify: true)
-            }
-            if let g = preset.titanGamma {
-                try? channel.writeSync(code: MonitorVCP.titanGamma, value: g.rawValue, via99: true, verify: true)
-            }
-            if let ct = preset.mccsColorTemp {
-                try? channel.writeSync(code: MonitorVCP.colorTemp, value: ct, via99: true, verify: false)
-            }
-        }
     }
 }

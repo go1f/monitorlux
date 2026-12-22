@@ -3,13 +3,13 @@ import AppKit
 import SwiftUI
 import CoreGraphics
 
-// MARK: - macOS 27 原生风格顶部毛玻璃胶囊 HUD（1:1 统一音量 / 亮度 / 模式切换美学）
+// MARK: - 原生风格顶部毛玻璃胶囊 HUD（统一亮度 / 音量 / 色彩切换美学）
 
 @MainActor
-public final class LumaHUDController {
+public final class LuxHUDController {
     private var panel: NSPanel?
     private var dismissWork: DispatchWorkItem?
-    private let model = LumaHUDModel()
+    private let model = LuxHUDModel()
 
     public init() {}
 
@@ -71,13 +71,12 @@ public final class LumaHUDController {
             p.level = .statusBar
             p.ignoresMouseEvents = true
             p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            p.contentView = NSHostingView(rootView: LumaPillHUDView(model: model))
+            p.contentView = NSHostingView(rootView: LuxPillHUDView(model: model))
             panel = p
         }
 
         guard let panel else { return }
         panel.setContentSize(panelSize)
-        // 贴近顶部菜单栏正下方居中（对齐 macOS 27 原生顶部胶囊位置）
         let vf = screen.visibleFrame
         let x = vf.midX - panelSize.width / 2
         let y = vf.maxY - panelSize.height - 14
@@ -103,7 +102,7 @@ public final class LumaHUDController {
 }
 
 @MainActor
-private final class LumaHUDModel: ObservableObject {
+final class LuxHUDModel: ObservableObject {
     enum Style { case meter, transition }
     @Published var style: Style = .meter
     @Published var icon: String = "speaker.wave.2.fill"
@@ -113,8 +112,8 @@ private final class LumaHUDModel: ObservableObject {
     @Published var isSuccess: Bool = false
 }
 
-private struct LumaPillHUDView: View {
-    @ObservedObject var model: LumaHUDModel
+struct LuxPillHUDView: View {
+    @ObservedObject var model: LuxHUDModel
 
     var body: some View {
         Group {
@@ -173,7 +172,7 @@ private struct LumaPillHUDView: View {
     }
 }
 
-// MARK: - 极简原生媒体键接管（仅接管亮度键 F1/F2 与外接屏音量键 F10/F11/F12，零多余自定义快捷键）
+// MARK: - 极简原生媒体键接管（仅接管亮度键 F1/F2 与外接屏音量键 F10/F11/F12）
 
 public enum MediaKeyAction {
     case brightnessUp(fine: Bool)
@@ -185,7 +184,6 @@ public enum MediaKeyAction {
 
 public final class HotkeyManager: @unchecked Sendable {
     public var onAction: ((MediaKeyAction) -> Void)?
-    /// 动态判定回调：仅当当前系统音频输出指向外接显示器（且原生无法调音量）时才拦截音量键
     public var shouldInterceptVolume: (() -> Bool)?
 
     public var interceptBrightnessKeys: Bool = true
@@ -210,7 +208,6 @@ public final class HotkeyManager: @unchecked Sendable {
             return false
         }
 
-        // 仅监听 NX_SYSDEFINED (14) 系统原生媒体键（亮度 F1/F2 + 音量 F10/F11/F12）
         let mask: CGEventMask = (1 << 14)
         let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         guard let tap = CGEvent.tapCreate(
@@ -263,17 +260,13 @@ public final class HotkeyManager: @unchecked Sendable {
         let mods = nsEvent.modifierFlags
         let fine = mods.contains(.option) && mods.contains(.shift)
 
-        // 亮度键：NX_KEYTYPE_BRIGHTNESS_UP = 2, DOWN = 3
         if interceptBrightnessKeys && (keyCode == 2 || keyCode == 3) {
             if isKeyDown {
                 dispatch(keyCode == 2 ? .brightnessUp(fine: fine) : .brightnessDown(fine: fine))
             }
-            // keyDown 与 keyUp 全部消费，绝不透传给系统，从根本上杜绝屏幕闪黑
             return nil
         }
 
-        // 音量键：NX_KEYTYPE_SOUND_UP = 0, DOWN = 1, MUTE = 7
-        // 智能路由：仅当音频输出到不可原生调音量的外接屏时才拦截，切回耳机/内置扬声器自动放行
         if interceptVolumeKeys && (keyCode == 0 || keyCode == 1 || keyCode == 7) {
             if shouldInterceptVolume?() == true {
                 if isKeyDown {

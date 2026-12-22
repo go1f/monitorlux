@@ -1,16 +1,16 @@
 import SwiftUI
-import LumaCore
+import MonitorLuxCore
 
-/// 极致精简、高呼吸感的仿 macOS 控制中心菜单栏弹窗
+/// 极致精简、高呼吸感的仿 macOS 控制中心菜单栏弹窗（自动适配中英文）
 public struct MenuBarPopoverView: View {
-    @ObservedObject var state: LumaState
+    @ObservedObject var state: MonitorLuxState
     let onOpenSettings: () -> Void
     let onQuit: () -> Void
 
     public var body: some View {
         VStack(spacing: 10) {
-            if state.hasLegacyMonitorControl {
-                legacyConflictBanner
+            if state.hasConflictingController {
+                conflictBanner
             } else if state.hasResidualGamma {
                 residualGammaBanner
             }
@@ -20,16 +20,14 @@ public struct MenuBarPopoverView: View {
                     externalDisplayCard(disp)
                 }
             } else if state.builtInDisplay != nil {
-                // 仅在外出单用 MacBook（未接外接屏）时展示内置屏卡片
                 builtInFallbackCard
             } else {
-                Text("未检测到显示器")
+                Text(L10n.t("No displays detected", "未检测到显示器"))
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 16)
             }
 
-            // 仅在尚未授辅助功能权限时温和提示（授权完毕自动消失，零常驻噪音）
             if !state.accessibilityGranted {
                 permissionTipRow
             }
@@ -38,10 +36,10 @@ public struct MenuBarPopoverView: View {
                 .padding(.vertical, 2)
 
             VStack(spacing: 2) {
-                NativeMenuActionRow(title: "设置…", shortcut: "⌘,", icon: "gearshape") {
+                NativeMenuActionRow(title: L10n.t("Settings…", "设置…"), shortcut: "⌘,", icon: "gearshape") {
                     onOpenSettings()
                 }
-                NativeMenuActionRow(title: "退出 LumaBar", shortcut: "⌘Q", icon: "power") {
+                NativeMenuActionRow(title: L10n.t("Quit MonitorLux", "退出 MonitorLux"), shortcut: "⌘Q", icon: "power") {
                     onQuit()
                 }
             }
@@ -49,16 +47,14 @@ public struct MenuBarPopoverView: View {
         .padding(.horizontal, 12)
         .padding(.top, 12)
         .padding(.bottom, 8)
-        .frame(width: 292)
+        .frame(width: 296)
     }
 
-    // MARK: - 外接屏主卡片（通栏对齐 · 无折行 · 无重复开关 · 无音量条）
-
     private func externalDisplayCard(_ disp: ExternalDisplayState) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            // 标题行：显示器名与亮度数值左右齐平，永不折行
+        let zh = L10n.preferChinese
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(disp.info.friendlyName)
+                Text(disp.info.friendlyName(preferChinese: zh))
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 6)
@@ -69,7 +65,6 @@ public struct MenuBarPopoverView: View {
                     .fixedSize()
             }
 
-            // 通栏 Apple Control Center 纯白滑块（左右与下方分段条严丝合缝对齐）
             NativeControlCenterSlider(
                 value: Binding(
                     get: { disp.sliderBrightness },
@@ -78,8 +73,7 @@ public struct MenuBarPopoverView: View {
                 icon: disp.sliderBrightness <= 0.01 ? "sun.min.fill" : "sun.max.fill"
             )
 
-            // 极简 3 档原生分段控制（单一模式入口，零视觉冗余）
-            let presets = ColorModePreset.presets(for: disp.info.vendorProfile)
+            let presets = ColorModePreset.presets(for: disp.info.quirkProfile)
             Picker("", selection: Binding(
                 get: { disp.activePresetID },
                 set: { newID in
@@ -89,7 +83,7 @@ public struct MenuBarPopoverView: View {
                 }
             )) {
                 ForEach(presets) { p in
-                    Text(p.shortTitle).tag(p.id)
+                    Text(p.localizedShortTitle(preferChinese: zh)).tag(p.id)
                 }
             }
             .pickerStyle(.segmented)
@@ -112,12 +106,10 @@ public struct MenuBarPopoverView: View {
         return "\(Int((disp.sliderBrightness * 100).rounded()))%"
     }
 
-    // MARK: - 纯笔记本模式兜底卡
-
     private var builtInFallbackCard: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .firstTextBaseline) {
-                Text("MacBook 内置屏")
+                Text(L10n.t("Built-in Display", "MacBook 内置屏"))
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Text("\(Int((state.builtInSlider * 100).rounded()))%")
@@ -143,19 +135,17 @@ public struct MenuBarPopoverView: View {
         )
     }
 
-    // MARK: - 轻量按需提示条
-
     private var permissionTipRow: some View {
         HStack(spacing: 8) {
             Image(systemName: "keyboard")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-            Text("开启外屏音量键与防黑屏接管")
+            Text(L10n.t("Enable brightness & audio keys", "开启外屏音量键与防黑屏接管"))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Button("授权") {
+            Button(L10n.t("Grant", "授权")) {
                 state.requestAccessibilityPermission()
             }
             .buttonStyle(.bordered)
@@ -166,17 +156,17 @@ public struct MenuBarPopoverView: View {
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    private var legacyConflictBanner: some View {
+    private var conflictBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.orange)
                 .font(.system(size: 12.5))
-            Text("旧版控屏软件正在运行")
+            Text(L10n.t("Another display tool is running", "检测到旧版控屏软件在运行"))
                 .font(.system(size: 11.5))
                 .lineLimit(1)
             Spacer()
-            Button("退出并还原") {
-                state.quitLegacyMonitorControlAndRestore()
+            Button(L10n.t("Quit & Reset", "退出并还原")) {
+                state.quitConflictingControllerAndRestore()
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
@@ -191,10 +181,10 @@ public struct MenuBarPopoverView: View {
             Image(systemName: "wand.and.stars")
                 .foregroundStyle(.secondary)
                 .font(.system(size: 12))
-            Text("检测到残留软件压暗曲线")
+            Text(L10n.t("Residual gamma dimming found", "检测到残留软件压暗曲线"))
                 .font(.system(size: 11.5))
             Spacer()
-            Button("还原") {
+            Button(L10n.t("Reset", "还原")) {
                 state.restoreCleanGamma()
             }
             .buttonStyle(.bordered)
@@ -205,8 +195,6 @@ public struct MenuBarPopoverView: View {
         .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
-
-// MARK: - 通栏 Apple Control Center 原生纯白滑块
 
 public struct NativeControlCenterSlider: View {
     @Binding var value: Double
@@ -255,8 +243,6 @@ public struct NativeControlCenterSlider: View {
         .frame(height: height)
     }
 }
-
-// MARK: - 原生菜单栏底部高亮操作行
 
 private struct NativeMenuActionRow: View {
     let title: String

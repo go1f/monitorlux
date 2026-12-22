@@ -14,14 +14,14 @@ public enum DDCError: Error, LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .symbolsUnavailable: return "无法加载 Apple Silicon IOAVService 符号"
-        case .channelNotFound: return "未检测到外接显示器 DDC/CI 通道"
+        case .symbolsUnavailable: return "Apple Silicon IOAVService symbols unavailable"
+        case .channelNotFound: return "No external display DDC/CI channel found"
         case .forbiddenWrite(let reason): return reason
-        case .ioFailure(let code): return "I2C 通信失败 (\(code))"
-        case .nullReply: return "显示器繁忙 (NULL)"
-        case .invalidReply(let raw): return "回包校验失败: \(raw)"
-        case .unsupported(let status): return "寄存器不支持 (0x\(String(format: "%02X", status)))"
-        case .retriesExhausted: return "DDC/CI 重试耗尽"
+        case .ioFailure(let code): return "I2C transfer failed (\(code))"
+        case .nullReply: return "Display busy (NULL reply)"
+        case .invalidReply(let raw): return "DDC reply checksum failed: \(raw)"
+        case .unsupported(let status): return "Unsupported VCP code (status 0x\(String(format: "%02X", status)))"
+        case .retriesExhausted: return "DDC/CI retries exhausted"
         }
     }
 }
@@ -66,13 +66,14 @@ public enum DDCFrameCodec {
     }
 }
 
-/// 单个外接显示器的专属 DDC/CI 硬件通道（无锁缓存可用性，绝不阻塞 UI 主线程）
+/// 单个外接显示器的专属 DDC/CI 硬件通道（由 MonitorQuirkProfile JSON 参数驱动节拍与安全护栏）
 public final class DDCChannel: @unchecked Sendable {
     typealias ReadI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
     typealias WriteI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeRawPointer, UInt32) -> IOReturn
 
     public let displayID: CGDirectDisplayID
-    public let profile: DisplayVendorProfile
+    public private(set) var profile: MonitorQuirkProfile
+    public let busKey: String
 
     private let ioQueue: DispatchQueue
     private let stateLock = NSLock()
@@ -83,10 +84,9 @@ public final class DDCChannel: @unchecked Sendable {
     private let readI2C: ReadI2CFn?
     private let writeI2C: WriteI2CFn?
 
-    // 针对泰坦 Mstar 固件和 AOC 标准 MCCS 分别调优节拍
-    private var minGapSec: Double { profile.usesTitan99Protocol ? 0.105 : 0.045 }
-    private var replyDelayUsec: useconds_t { profile.usesTitan99Protocol ? 42_000 : 38_000 }
-    private var retryWaitUsec: useconds_t { profile.usesTitan99Protocol ? 324_000 : 120_000 }
+    private var minGapSec: Double { Double(max(20, profile.ddc.minGapMs)) / 1000.0 }
+    private var replyDelayUsec: useconds_t { useconds_t(max(20, profile.ddc.replyDelayMs) * 1000) }
+    private var retryWaitUsec: useconds_t { useconds_t(max(50, profile.ddc.retryWaitMs) * 1000) }
 
     /// 主线程安全读取：绝不进入 ioQueue.sync，彻底杜绝 UI 卡死
     public var isAvailableFast: Bool {
@@ -95,19 +95,28 @@ public final class DDCChannel: @unchecked Sendable {
         return _cachedAvailable
     }
 
-    init(displayID: CGDirectDisplayID, profile: DisplayVendorProfile, service: CFTypeRef?, readFn: ReadI2CFn?, writeFn: WriteI2CFn?) {
+    init(
+        displayID: CGDirectDisplayID,
+        profile: MonitorQuirkProfile,
+        busKey: String,
+        service: CFTypeRef?,
+        readFn: ReadI2CFn?,
+        writeFn: WriteI2CFn?
+    ) {
         self.displayID = displayID
         self.profile = profile
+        self.busKey = busKey
         self.avService = service
         self._cachedAvailable = (service != nil && readFn != nil && writeFn != nil)
         self.readI2C = readFn
         self.writeI2C = writeFn
-        self.ioQueue = DispatchQueue(label: "com.lumabar.ddc.\(displayID)", qos: .userInitiated)
+        self.ioQueue = DispatchQueue(label: "io.github.go1f.monitorlux.ddc.\(displayID)", qos: .userInitiated)
     }
 
-    func updateService(_ service: CFTypeRef?) {
+    func update(service: CFTypeRef?, profile: MonitorQuirkProfile) {
         stateLock.lock()
         self.avService = service
+        self.profile = profile
         self._cachedAvailable = (service != nil && readI2C != nil && writeI2C != nil)
         stateLock.unlock()
     }
@@ -154,7 +163,7 @@ public final class DDCChannel: @unchecked Sendable {
 
     @discardableResult
     private func settleLocked(maxTries: Int = 14) -> Bool {
-        guard profile.usesTitan99Protocol else { return true }
+        guard profile.usesMstar99Protocol else { return true }
         var good = 0
         for _ in 0..<maxTries {
             if (try? getOnceLocked(MonitorVCP.vcpVersion)) != nil {
@@ -173,7 +182,7 @@ public final class DDCChannel: @unchecked Sendable {
 
     /// 同步读取寄存器（仅供后台线程或 CLI 调用，切勿在主线程调用）
     public func readSync(code: UInt8, via99: Bool = false, retries: Int = 4) throws -> (max: UInt16, current: UInt16) {
-        let actualVia99 = profile.usesTitan99Protocol && via99 && !MonitorVCP.isTableSelectorCode(code)
+        let actualVia99 = profile.usesMstar99Protocol && via99 && !MonitorVCP.isTableSelectorCode(code)
         return try ioQueue.sync {
             try readLocked(code: code, via99: actualVia99, retries: retries)
         }
@@ -184,13 +193,13 @@ public final class DDCChannel: @unchecked Sendable {
         for _ in 0..<max(1, retries) {
             do {
                 if via99 {
-                    let r99 = try getOnceLocked(MonitorVCP.titanPrefix99)
+                    let r99 = try getOnceLocked(MonitorVCP.mstarPrefix99)
                     guard r99.max == 0xFAFA && r99.current == 0xFAFA else {
                         throw DDCError.invalidReply("99 != FAFA")
                     }
                 }
                 let res = try getOnceLocked(code)
-                if via99 && code == MonitorVCP.titanPictureMode {
+                if via99 && code == MonitorVCP.mstarPictureMode {
                     _ = try? getOnceLocked(MonitorVCP.vcpVersion)
                 }
                 return res
@@ -219,7 +228,8 @@ public final class DDCChannel: @unchecked Sendable {
         if let errMsg = MonitorVCP.validateWrite(code: code, value: value, profile: profile) {
             throw DDCError.forbiddenWrite(errMsg)
         }
-        let actualVia99 = profile.usesTitan99Protocol && via99 && !MonitorVCP.titanPlainOnlyCodes.contains(code)
+        let plainOnly = profile.ddc.parsedPlainOnlyCodes
+        let actualVia99 = profile.usesMstar99Protocol && via99 && !plainOnly.contains(code)
         try ioQueue.sync {
             let attempts = verify ? 2 : 1
             for attempt in 0..<attempts {
@@ -228,7 +238,7 @@ public final class DDCChannel: @unchecked Sendable {
                     _ = settleLocked(maxTries: 8)
                 }
                 if actualVia99 {
-                    try setOnceLocked(MonitorVCP.titanPrefix99, value: value)
+                    try setOnceLocked(MonitorVCP.mstarPrefix99, value: value)
                     usleep(60_000)
                 }
                 try setOnceLocked(code, value: value)
@@ -237,7 +247,7 @@ public final class DDCChannel: @unchecked Sendable {
                     usleep(85_000)
                     let rbVia99 = MonitorVCP.isTableSelectorCode(code) ? false : actualVia99
                     if let rb = try? readLocked(code: code, via99: rbVia99, retries: 2) {
-                        let actual = (code == MonitorVCP.titanInput99) ? (rb.current & 0x00FF) : rb.current
+                        let actual = (code == MonitorVCP.mstarInput99) ? (rb.current & 0x00FF) : rb.current
                         if actual == value { return }
                     }
                 } else {
@@ -250,7 +260,8 @@ public final class DDCChannel: @unchecked Sendable {
     /// 异步写入（主线程安全调用，绝不阻塞 UI）
     public func writeAsync(code: UInt8, value: UInt16, via99: Bool = false, verify: Bool = false) {
         if MonitorVCP.validateWrite(code: code, value: value, profile: profile) != nil { return }
-        let actualVia99 = profile.usesTitan99Protocol && via99 && !MonitorVCP.titanPlainOnlyCodes.contains(code)
+        let plainOnly = profile.ddc.parsedPlainOnlyCodes
+        let actualVia99 = profile.usesMstar99Protocol && via99 && !plainOnly.contains(code)
         ioQueue.async { [weak self] in
             guard let self else { return }
             let attempts = verify ? 2 : 1
@@ -261,7 +272,7 @@ public final class DDCChannel: @unchecked Sendable {
                 }
                 do {
                     if actualVia99 {
-                        try self.setOnceLocked(MonitorVCP.titanPrefix99, value: value)
+                        try self.setOnceLocked(MonitorVCP.mstarPrefix99, value: value)
                         usleep(60_000)
                     }
                     try self.setOnceLocked(code, value: value)
@@ -279,7 +290,7 @@ public final class DDCChannel: @unchecked Sendable {
     }
 }
 
-/// 多显示器 IOAVService 自动发现与精确配对管理器（支持同时连接泰坦 P275MV MAX + AOC U27U2DP）
+/// 多显示器 IOAVService 自动发现与 dispextN 总线精确配对管理器
 public final class DDCChannelPool: @unchecked Sendable {
     private typealias CreateWithServiceFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
     private typealias ReadI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
@@ -303,7 +314,7 @@ public final class DDCChannelPool: @unchecked Sendable {
         writeI2C = load("IOAVServiceWriteI2C", as: WriteI2CFn.self)
     }
 
-    /// 扫描 IORegistry，把每个外部显示器的 CGDirectDisplayID 与对应的 DCPAVServiceProxy 绑定
+    /// 扫描 IORegistry，把每个外部显示器的 CGDirectDisplayID 与对应的 DCPAVServiceProxy 一对一绑定
     public func refreshChannels(for displays: [DisplayInfo]) {
         let externalDisplays = displays.filter { !$0.isBuiltIn }
         let discovered = discoverExternalAVServices()
@@ -314,6 +325,7 @@ public final class DDCChannelPool: @unchecked Sendable {
         var usedIndices = Set<Int>()
         for disp in externalDisplays {
             var matchedService: CFTypeRef?
+            var matchedBusKey = ""
 
             // 1. 优先按 dispext 节点上的 ProductID + VendorID 精准配对
             if let idx = discovered.firstIndex(where: { item in
@@ -324,6 +336,7 @@ public final class DDCChannelPool: @unchecked Sendable {
             }) {
                 usedIndices.insert(discovered[idx].index)
                 matchedService = discovered[idx].service
+                matchedBusKey = discovered[idx].dispExtPrefix
             }
             // 2. 次选按产品名称模糊匹配
             else if let idx = discovered.firstIndex(where: { item in
@@ -333,19 +346,22 @@ public final class DDCChannelPool: @unchecked Sendable {
             }) {
                 usedIndices.insert(discovered[idx].index)
                 matchedService = discovered[idx].service
+                matchedBusKey = discovered[idx].dispExtPrefix
             }
             // 3. 兜底按顺序分配第一个未绑定的外部 IOAVService
             else if let idx = discovered.firstIndex(where: { !usedIndices.contains($0.index) }) {
                 usedIndices.insert(discovered[idx].index)
                 matchedService = discovered[idx].service
+                matchedBusKey = discovered[idx].dispExtPrefix
             }
 
             if let existing = channels[disp.id] {
-                existing.updateService(matchedService)
+                existing.update(service: matchedService, profile: disp.quirkProfile)
             } else {
                 channels[disp.id] = DDCChannel(
                     displayID: disp.id,
-                    profile: disp.vendorProfile,
+                    profile: disp.quirkProfile,
+                    busKey: matchedBusKey,
                     service: matchedService,
                     readFn: readI2C,
                     writeFn: writeI2C
@@ -372,7 +388,6 @@ public final class DDCChannelPool: @unchecked Sendable {
     private func discoverExternalAVServices() -> [DiscoveredAV] {
         guard let create = createWithService else { return [] }
 
-        // 先建立 dispextN -> (vendorID, productID, productName) 映射
         var dispMetaByBus: [String: (vendor: UInt32, product: UInt32, name: String)] = [:]
         var clcdIter: io_iterator_t = 0
         if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleCLCD2"), &clcdIter) == KERN_SUCCESS {
@@ -392,7 +407,6 @@ public final class DDCChannelPool: @unchecked Sendable {
             }
         }
 
-        // 扫描所有 External DCPAVServiceProxy
         var result: [DiscoveredAV] = []
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iter) == KERN_SUCCESS else {
@@ -424,7 +438,6 @@ public final class DDCChannelPool: @unchecked Sendable {
         return result
     }
 
-    /// 沿父节点链提取 "dispext0" / "dispext1" 等总线前缀用于多屏一对一精准匹配
     private func findDispExtKey(for entry: io_registry_entry_t) -> String {
         var current = entry
         IOObjectRetain(current)

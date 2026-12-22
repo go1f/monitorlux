@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "id": "aoc-u27u2dp",
+  "displayName": "AOC U27U2DP Ultra",
+  "badge": "Nano IPS Black · HDR400",
+  "badgeZh": "AOC Nano IPS Black 特调",
+  "vendor": "AOC",
+  "match": {
+    "vendorIDs": [1507],
+    "productIDs": [9987],
+    "nameContains": ["U27U2D", "U27U2DP"]
+  },
+  "ddc": {
+    "protocol": "standard-mccs",
+    "minGapMs": 45,
+    "replyDelayMs": 38,
+    "retryWaitMs": 120,
+    "muteValue": 2,
+    "unmuteValue": 1,
+    "forbiddenWriteCodes": ["0xF0"],
+    "plainOnlyCodes": []
+  },
+  "presets": [
+    {
+      "id": "native-p3",
+      "shortTitle": "P3",
+      "shortTitleZh": "原彩 P3",
+      "fullTitle": "Nano IPS Black · Display P3",
+      "fullTitleZh": "Nano IPS Black · 原彩 P3",
+      "description": "Full 98% DCI-P3 gamut and 2000:1 contrast tuned to match MacBook Retina",
+      "descriptionZh": "释放 98% DCI-P3 广色域与 2000:1 黑位，贴合 MacBook 色彩",
+      "macHDREnabled": false,
+      "colorProfile": "display-p3",
+      "suggestedSlider": 0.55,
+      "vcpWrites": []
+    },
+    {
+      "id": "srgb",
+      "shortTitle": "sRGB",
+      "shortTitleZh": "精准 sRGB",
+      "fullTitle": "Accurate sRGB",
+      "fullTitleZh": "AOC 精准 sRGB",
+      "description": "Standard sRGB ColorSync profile for web, UI design and document clarity",
+      "descriptionZh": "匹配标准 sRGB 色彩管理，适合文档阅读与前端/网页校色",
+      "macHDREnabled": false,
+      "colorProfile": "srgb",
+      "suggestedSlider": 0.55,
+      "vcpWrites": []
+    },
+    {
+      "id": "hdr",
+      "shortTitle": "HDR400",
+      "shortTitleZh": "HDR400",
+      "fullTitle": "DisplayHDR 400",
+      "fullTitleZh": "DisplayHDR 400",
+      "description": "Enables HDR400 with native Apple reference-white dimming, bypassing locked OSD brightness",
+      "descriptionZh": "开启 HDR400 并改用 Apple 原生白点调暗，无视硬件亮度锁定",
+      "macHDREnabled": true,
+      "colorProfile": "factory",
+      "suggestedSlider": 0.65,
+      "vcpWrites": []
+    }
+  ]
+}

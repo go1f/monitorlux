@@ -12,9 +12,9 @@ public enum ColorProfileChoice: String, CaseIterable, Identifiable, Codable, Sen
     case adobeRGB = "adobe-rgb"
 
     public var id: String { rawValue }
-    public var displayName: String {
+    public func localizedName(preferChinese: Bool) -> String {
         switch self {
-        case .factory: return "出厂默认"
+        case .factory: return preferChinese ? "出厂默认" : "Factory Default"
         case .displayP3: return "Display P3"
         case .sRGB: return "sRGB"
         case .adobeRGB: return "Adobe RGB"
@@ -38,7 +38,7 @@ public struct DisplayInfo: Identifiable, Equatable, Sendable {
     public let vendorID: UInt32
     public let productID: UInt32
     public let isBuiltIn: Bool
-    public let vendorProfile: DisplayVendorProfile
+    public let quirkProfile: MonitorQuirkProfile
     public let supportsHDR: Bool
     public let isHDREnabled: Bool
     public let canUseNativeBrightness: Bool
@@ -49,19 +49,52 @@ public struct DisplayInfo: Identifiable, Equatable, Sendable {
     public let currentProfileChoice: ColorProfileChoice
     public let currentProfileName: String
 
+    public init(
+        id: CGDirectDisplayID,
+        name: String,
+        vendorID: UInt32,
+        productID: UInt32,
+        isBuiltIn: Bool,
+        quirkProfile: MonitorQuirkProfile,
+        supportsHDR: Bool,
+        isHDREnabled: Bool,
+        canUseNativeBrightness: Bool,
+        currentNativeBrightness: Float?,
+        currentNits: Double?,
+        edrPotentialMax: Double,
+        gammaScaleMax: Float,
+        currentProfileChoice: ColorProfileChoice,
+        currentProfileName: String
+    ) {
+        self.id = id
+        self.name = name
+        self.vendorID = vendorID
+        self.productID = productID
+        self.isBuiltIn = isBuiltIn
+        self.quirkProfile = quirkProfile
+        self.supportsHDR = supportsHDR
+        self.isHDREnabled = isHDREnabled
+        self.canUseNativeBrightness = canUseNativeBrightness
+        self.currentNativeBrightness = currentNativeBrightness
+        self.currentNits = currentNits
+        self.edrPotentialMax = edrPotentialMax
+        self.gammaScaleMax = gammaScaleMax
+        self.currentProfileChoice = currentProfileChoice
+        self.currentProfileName = currentProfileName
+    }
+
     public var hasResidualGammaDimming: Bool {
         gammaScaleMax < 0.985
     }
 
-    public var friendlyName: String {
-        switch vendorProfile {
-        case .appleBuiltIn:
-            return "MacBook 内置屏"
-        case .aocU27U2DP:
-            return name.uppercased() == "U27U2D" ? "AOC U27U2DP Ultra" : name
-        default:
-            return name
+    public func friendlyName(preferChinese: Bool = false) -> String {
+        if isBuiltIn {
+            return preferChinese ? "MacBook 内置屏" : "Built-in Display"
         }
+        if quirkProfile.id != MonitorQuirkProfile.genericExternal.id && !quirkProfile.displayName.isEmpty {
+            return quirkProfile.displayName
+        }
+        return name.isEmpty ? (preferChinese ? "外接显示器" : "External Display") : name
     }
 }
 
@@ -80,8 +113,10 @@ public final class DisplayBridge: @unchecked Sendable {
     private let cdSupportsHDR: CDSupportsHDRFn?
     private let cdIsHDR: CDIsHDRFn?
     private let cdSetHDR: CDSetHDRFn?
+    public let registry: MonitorProfileRegistry
 
-    public init() {
+    public init(registry: MonitorProfileRegistry = .shared) {
+        self.registry = registry
         _ = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
         _ = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
         func load<T>(_ name: String, as type: T.Type) -> T? {
@@ -106,7 +141,7 @@ public final class DisplayBridge: @unchecked Sendable {
             let isBuiltIn = CGDisplayIsBuiltin(id) != 0
             let vendorID = CGDisplayVendorNumber(id)
             let productID = CGDisplayModelNumber(id)
-            let profile = DisplayVendorProfile.detect(name: name, vendorID: vendorID, productID: productID, isBuiltIn: isBuiltIn)
+            let profile = registry.resolve(name: name, vendorID: vendorID, productID: productID, isBuiltIn: isBuiltIn)
 
             let supportsHDR = cdSupportsHDR?(id) ?? false
             let isHDR = cdIsHDR?(id) ?? false
@@ -128,7 +163,7 @@ public final class DisplayBridge: @unchecked Sendable {
                 vendorID: vendorID,
                 productID: productID,
                 isBuiltIn: isBuiltIn,
-                vendorProfile: profile,
+                quirkProfile: profile,
                 supportsHDR: supportsHDR,
                 isHDREnabled: isHDR,
                 canUseNativeBrightness: canNative,
@@ -184,7 +219,7 @@ public final class DisplayBridge: @unchecked Sendable {
     public func readColorProfile(displayID: CGDirectDisplayID) -> (name: String, choice: ColorProfileChoice) {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
               let info = ColorSyncDeviceCopyDeviceInfo(kColorSyncDisplayDeviceClass.takeUnretainedValue(), uuid)?.takeRetainedValue() as? [String: Any] else {
-            return ("出厂默认", .factory)
+            return ("Factory Default", .factory)
         }
         var activeURL: URL?
         if let custom = info["CustomProfiles"] as? [String: Any], let url = custom["1"] as? URL {
@@ -194,12 +229,12 @@ public final class DisplayBridge: @unchecked Sendable {
                   let url = entry["DeviceProfileURL"] as? URL {
             activeURL = url
         }
-        guard let url = activeURL else { return ("出厂默认", .factory) }
+        guard let url = activeURL else { return ("Factory Default", .factory) }
         let path = url.path
         if path == ColorProfileChoice.displayP3.systemICCPath { return ("Display P3", .displayP3) }
         if path == ColorProfileChoice.sRGB.systemICCPath { return ("sRGB", .sRGB) }
         if path == ColorProfileChoice.adobeRGB.systemICCPath { return ("Adobe RGB", .adobeRGB) }
-        return ("出厂默认", .factory)
+        return ("Factory Default", .factory)
     }
 
     @discardableResult
@@ -258,11 +293,13 @@ public final class DisplayBridge: @unchecked Sendable {
         return map
     }
 
-    public static func runningLegacyMonitorControl() -> NSRunningApplication? {
+    /// 检测可能产生 Gamma 压暗/键位冲突的旧控屏软件（含旧版 MonitorControl 与旧版 LumaBar）
+    public static func runningConflictingDisplayController() -> NSRunningApplication? {
         NSWorkspace.shared.runningApplications.first {
             $0.bundleIdentifier == "me.guillaumeb.MonitorControl"
             || $0.bundleIdentifier == "app.monitorcontrol.MonitorControl"
             || $0.localizedName == "MonitorControl"
+            || $0.bundleIdentifier == "io.github.go1f.lumabar"
             || $0.bundleIdentifier == "com.titancontrol.app"
         }
     }

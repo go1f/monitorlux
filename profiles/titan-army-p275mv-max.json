@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "id": "titan-army-p275mv-max",
+  "displayName": "Titan Army P275MV MAX",
+  "badge": "QD-MiniLED · Mstar99",
+  "badgeZh": "泰坦 MiniLED 特调",
+  "vendor": "Titan Army",
+  "match": {
+    "vendorIDs": [12547],
+    "productIDs": [],
+    "nameContains": ["P275MV", "TITAN"]
+  },
+  "ddc": {
+    "protocol": "mstar99",
+    "minGapMs": 105,
+    "replyDelayMs": 42,
+    "retryWaitMs": 324,
+    "muteValue": 0,
+    "unmuteValue": 1,
+    "forbiddenWriteCodes": ["0xF0"],
+    "plainOnlyCodes": ["0x02", "0x39", "0x62", "0x8D", "0xE2", "0xCA", "0xDC", "0x04", "0x05", "0x06", "0x08", "0x0A", "0xB0"]
+  },
+  "presets": [
+    {
+      "id": "native-p3",
+      "shortTitle": "P3",
+      "shortTitleZh": "原彩",
+      "fullTitle": "Native P3 (MacView)",
+      "fullTitleZh": "日常原彩（MacView + P3）",
+      "description": "Balanced wide gamut close to MacBook Retina, disables local dimming halo and unlocks hardware dimming",
+      "descriptionZh": "接近 MacBook 观感，关闭分区光晕并解锁物理背光调暗",
+      "macHDREnabled": false,
+      "colorProfile": "display-p3",
+      "suggestedSlider": 0.48,
+      "vcpWrites": [
+        { "code": "0x4A", "value": 0, "via99": true, "verify": false, "delayMs": 150 },
+        { "code": "0x22", "value": 18, "via99": true, "verify": true, "delayMs": 300 },
+        { "code": "0x47", "value": 2, "via99": true, "verify": true, "delayMs": 0 },
+        { "code": "0x26", "value": 6, "via99": true, "verify": true, "delayMs": 0 },
+        { "code": "0x14", "value": 5, "via99": true, "verify": false, "delayMs": 0 }
+      ]
+    },
+    {
+      "id": "srgb",
+      "shortTitle": "sRGB",
+      "shortTitleZh": "sRGB",
+      "fullTitle": "Accurate sRGB",
+      "fullTitleZh": "精准 sRGB",
+      "description": "Calibrated sRGB clamp (~ΔE 0.85) without web/UI oversaturation",
+      "descriptionZh": "色准 ΔE≈0.85，消除网页与文档过饱和",
+      "macHDREnabled": false,
+      "colorProfile": "srgb",
+      "suggestedSlider": 0.48,
+      "vcpWrites": [
+        { "code": "0x4A", "value": 0, "via99": true, "verify": false, "delayMs": 150 },
+        { "code": "0x22", "value": 22, "via99": true, "verify": true, "delayMs": 300 },
+        { "code": "0x47", "value": 2, "via99": true, "verify": true, "delayMs": 0 },
+        { "code": "0x26", "value": 6, "via99": true, "verify": true, "delayMs": 0 },
+        { "code": "0x14", "value": 5, "via99": true, "verify": false, "delayMs": 0 }
+      ]
+    },
+    {
+      "id": "hdr",
+      "shortTitle": "HDR",
+      "shortTitleZh": "HDR",
+      "fullTitle": "HDR (2304-Zone MiniLED)",
+      "fullTitleZh": "HDR 模式",
+      "description": "Enables macOS HDR + 2304-zone local dimming with native Apple reference-white dimming",
+      "descriptionZh": "2304 分区高动态范围 + Apple 原生参考白点调暗，输入法不刺眼",
+      "macHDREnabled": true,
+      "colorProfile": "factory",
+      "suggestedSlider": 0.62,
+      "vcpWrites": [
+        { "code": "0x4A", "value": 1, "via99": true, "verify": true, "delayMs": 200 },
+        { "code": "0x47", "value": 6, "via99": true, "verify": true, "delayMs": 0 }
+      ]
+    }
+  ]
+}
