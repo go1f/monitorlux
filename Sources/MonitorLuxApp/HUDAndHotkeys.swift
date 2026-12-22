@@ -208,7 +208,10 @@ public final class HotkeyManager: @unchecked Sendable {
             return false
         }
 
+        // 监听 NX_SYSDEFINED (14, 媒体功能键) 及 keyDown/keyUp (拦截部分键盘的硬件亮度虚拟键码 144/145)
         let mask: CGEventMask = (1 << 14)
+            | (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
         let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -246,6 +249,22 @@ public final class HotkeyManager: @unchecked Sendable {
     private func handleEvent(type: CGEventType, cgEvent: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return Unmanaged.passUnretained(cgEvent)
+        }
+
+        // 兜底拦截直接发送 Apple 亮度虚拟键码 (144=亮, 145=暗) 的键位事件，彻底防止透传给系统闪黑
+        if type == .keyDown || type == .keyUp {
+            if interceptBrightnessKeys {
+                let kc = cgEvent.getIntegerValueField(.keyboardEventKeycode)
+                if kc == 144 || kc == 145 {
+                    if type == .keyDown {
+                        let flags = cgEvent.flags
+                        let fine = flags.contains(.maskAlternate) && flags.contains(.maskShift)
+                        dispatch(kc == 144 ? .brightnessUp(fine: fine) : .brightnessDown(fine: fine))
+                    }
+                    return nil
+                }
+            }
             return Unmanaged.passUnretained(cgEvent)
         }
 

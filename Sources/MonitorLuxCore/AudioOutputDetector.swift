@@ -106,4 +106,26 @@ public enum AudioOutputDetector {
         }
         return externals.first?.id
     }
+
+    /// 监听系统默认音频输出设备变更（事件驱动，避免在 CGEventTap 回调内执行同步 CoreAudio IPC）
+    public static func startDefaultOutputObserver(
+        queue: DispatchQueue = DispatchQueue.global(qos: .utility),
+        onChange: @escaping @Sendable () -> Void
+    ) -> AudioObjectPropertyListenerBlock {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            onChange()
+        }
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            queue,
+            block
+        )
+        return block
+    }
 }

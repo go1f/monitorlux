@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import MonitorLuxCore
 
-let appVersion = "2.0.0"
+let appVersion = "2.0.1"
 let engine = MonitorLuxEngine()
 let rawArgs = Array(CommandLine.arguments.dropFirst())
 
@@ -243,7 +243,11 @@ case "brightness":
         let res = engine.setBrightness(for: target, slider: slider, clearGammaIfNeeded: true)
         if res.mode == .hardwareDDC, let hw = res.hardwarePercent, let ch = engine.ddcPool.channel(for: target.id) {
             try? ch.writeSync(code: MonitorVCP.brightness, value: UInt16(hw), via99: ch.profile.usesMstar99Protocol, verify: true)
-            print("\(target.friendlyName()): hardware DDC brightness set to \(hw)%")
+            if res.lutScale < 0.99 {
+                print("\(target.friendlyName()): hardware DDC brightness 0% + deep-dim LUT \(Int((res.lutScale * 100).rounded()))%")
+            } else {
+                print("\(target.friendlyName()): hardware DDC brightness set to \(hw)%")
+            }
         } else if res.mode == .builtInSafeNative {
             print("\(target.friendlyName()): built-in safe brightness set to \(Int(pct.rounded()))%")
         } else {

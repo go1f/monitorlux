@@ -76,13 +76,44 @@ public final class MonitorLuxState: ObservableObject {
     private let bgQueue = DispatchQueue(label: "io.github.go1f.monitorlux.state.bg", qos: .userInitiated)
     private var nitsRefreshWork: DispatchWorkItem?
     private var builtInFollowerTimer: Timer?
+    private var permissionWatchTimer: Timer?
+    private var audioOutputListener: Any?
     private var lastObservedBuiltInRaw: Float = -1
     private var suppressFollowerUntil: Date = .distantPast
     private var lastDDCSyncDate: Date = .distantPast
     private var isSyncingDDC = false
 
-    private let audioCacheLock = NSLock()
-    private var cachedDisplaysForAudio: [DisplayInfo] = []
+    private final class AudioRoutingCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var displays: [DisplayInfo] = []
+        private var externalAudioDisplayID: CGDirectDisplayID? = nil
+
+        func updateDisplays(_ newDisplays: [DisplayInfo]) {
+            lock.lock()
+            displays = newDisplays
+            lock.unlock()
+        }
+
+        func currentDisplays() -> [DisplayInfo] {
+            lock.lock()
+            defer { lock.unlock() }
+            return displays
+        }
+
+        func setExternalAudioDisplayID(_ id: CGDirectDisplayID?) {
+            lock.lock()
+            externalAudioDisplayID = id
+            lock.unlock()
+        }
+
+        func hasExternalAudio() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return externalAudioDisplayID != nil
+        }
+    }
+
+    private let audioCache = AudioRoutingCache()
 
     public init(forPreview: Bool = false) {
         if forPreview { return }
@@ -98,12 +129,10 @@ public final class MonitorLuxState: ObservableObject {
         hotkeys.interceptBrightnessKeys = interceptBrightnessKeys
         hotkeys.interceptVolumeKeys = interceptVolumeKeys
 
-        hotkeys.shouldInterceptVolume = { [weak self] in
-            guard let self else { return false }
-            self.audioCacheLock.lock()
-            let displays = self.cachedDisplaysForAudio
-            self.audioCacheLock.unlock()
-            return AudioOutputDetector.activeExternalAudioDisplayID(among: displays) != nil
+        // 零 IPC 极速判断，绝不在 CGEventTap 回调中阻塞超时
+        let cache = audioCache
+        hotkeys.shouldInterceptVolume = {
+            cache.hasExternalAudio()
         }
 
         hotkeys.onAction = { [weak self] action in
@@ -111,7 +140,53 @@ public final class MonitorLuxState: ObservableObject {
         }
         accessibilityGranted = hotkeys.start(promptPermission: false)
         launchAtLogin = LaunchAtLoginManager.ensureDefaultEnabledIfFirstLaunch()
+        audioOutputListener = AudioOutputDetector.startDefaultOutputObserver { [weak self] in
+            self?.refreshAudioRoutingCache()
+        }
         updateBuiltInBrightnessFollower()
+        startPermissionWatcherIfNeeded()
+    }
+
+    /// 监听辅助功能授权变化：用户在系统设置勾选后 1.5s 内自动热启动 CGEventTap，无需重启或重开菜单
+    private func startPermissionWatcherIfNeeded() {
+        permissionWatchTimer?.invalidate()
+        permissionWatchTimer = nil
+        guard !hotkeys.isListening else { return }
+        permissionWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.hotkeys.isListening {
+                    self.accessibilityGranted = true
+                    self.permissionWatchTimer?.invalidate()
+                    self.permissionWatchTimer = nil
+                    return
+                }
+                if HotkeyManager.isAccessibilityTrusted(prompt: false) {
+                    let started = self.hotkeys.start(promptPermission: false)
+                    self.accessibilityGranted = started
+                    if started {
+                        self.permissionWatchTimer?.invalidate()
+                        self.permissionWatchTimer = nil
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated private func refreshAudioRoutingCache() {
+        let displays = audioCache.currentDisplays()
+        let extAudioID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays)
+        let audioName: String?
+        if let audioOut = AudioOutputDetector.currentDefaultOutput(), audioOut.isExternalDisplayWithoutNativeVolume {
+            audioName = audioOut.name
+        } else {
+            audioName = nil
+        }
+
+        audioCache.setExternalAudioDisplayID(extAudioID)
+        DispatchQueue.main.async { [weak self] in
+            self?.activeExternalAudioName = audioName
+        }
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
@@ -124,22 +199,20 @@ public final class MonitorLuxState: ObservableObject {
     public func refreshDisplays(syncDDCIfStale: Bool = true) {
         MonitorProfileRegistry.shared.reload()
         hasConflictingController = DisplayBridge.runningConflictingDisplayController() != nil
-        accessibilityGranted = HotkeyManager.isAccessibilityTrusted(prompt: false)
-        if accessibilityGranted && !hotkeys.isListening {
+        if HotkeyManager.isAccessibilityTrusted(prompt: false) && !hotkeys.isListening {
             _ = hotkeys.start(promptPermission: false)
+        }
+        accessibilityGranted = hotkeys.isListening
+        if !accessibilityGranted {
+            startPermissionWatcherIfNeeded()
         }
 
         let all = engine.bridge.listDisplays(includeNits: false)
-        audioCacheLock.lock()
-        cachedDisplaysForAudio = all
-        audioCacheLock.unlock()
+        audioCache.updateDisplays(all)
 
         engine.ddcPool.refreshChannels(for: all)
-
-        if let audioOut = AudioOutputDetector.currentDefaultOutput(), audioOut.isExternalDisplayWithoutNativeVolume {
-            activeExternalAudioName = audioOut.name
-        } else {
-            activeExternalAudioName = nil
+        bgQueue.async { [weak self] in
+            self?.refreshAudioRoutingCache()
         }
 
         let builtIn = all.first(where: { $0.isBuiltIn })
@@ -176,7 +249,12 @@ public final class MonitorLuxState: ObservableObject {
                 firmwareVersion: old?.firmwareVersion ?? ""
             )
         }
-        hasResidualGamma = externals.contains(where: { $0.hasResidualGammaDimming })
+        // 仅当 HDR 屏出现 Gamma 压暗，或 SDR 屏在非暗室延伸区 (>= 35%) 出现压暗时，才判定为外部软件残留
+        hasResidualGamma = externalDisplays.contains { disp in
+            guard disp.info.hasResidualGammaDimming else { return false }
+            if disp.info.isHDREnabled { return true }
+            return disp.sliderBrightness >= BrightnessCurve.sdrHardwareSplit
+        }
         if selectedAdvancedDisplayID == 0 || !externals.contains(where: { $0.id == selectedAdvancedDisplayID }) {
             selectedAdvancedDisplayID = externals.first?.id ?? 0
         }
@@ -222,10 +300,12 @@ public final class MonitorLuxState: ObservableObject {
                 for item in results {
                     guard let idx = self.externalDisplays.firstIndex(where: { $0.id == item.0 }) else { continue }
                     if self.externalDisplays[idx].pipelineMode == .hardwareDDC, let hw = item.1 {
-                        self.externalDisplays[idx].sliderBrightness = BrightnessCurve.hardwareDDCToSlider(
-                            hw,
+                        let lutScale = self.engine.bridge.readGammaMax(displayID: item.0)
+                        self.externalDisplays[idx].sliderBrightness = BrightnessCurve.sdrCombinedToSlider(
+                            hardwareDDC: hw,
+                            lutScale: lutScale,
                             perceptual: self.usePerceptualSDRCurve,
-                            preventBlackout: self.preventBuiltInBlackout
+                            deepDimming: true
                         )
                     }
                     if let v = item.2 { self.externalDisplays[idx].volume = Double(v) }
@@ -343,26 +423,12 @@ public final class MonitorLuxState: ObservableObject {
     }
 
     private func pollBuiltInBrightnessFallback() {
+        // 已授予辅助功能权限时由 CGEventTap 直接零闪烁硬截断，不走轮询
         guard !hotkeys.isListening else { return }
         guard Date() >= suppressFollowerUntil, let builtIn = builtInDisplay else { return }
         guard let raw = engine.bridge.getNativeBrightness(displayID: builtIn.id) else { return }
 
-        let minSafe = Float(BrightnessCurve.builtInSafeMin)
-        if preventBuiltInBlackout && raw < minSafe {
-            suppressFollowerUntil = Date().addingTimeInterval(0.35)
-            lastObservedBuiltInRaw = minSafe
-            builtInSlider = 0.0
-            engine.bridge.setNativeBrightness(displayID: builtIn.id, value: minSafe)
-            if syncDisplays {
-                for idx in externalDisplays.indices {
-                    externalDisplays[idx].sliderBrightness = 0.0
-                    _ = engine.setBrightness(for: externalDisplays[idx].info, slider: 0.0)
-                }
-                scheduleAsyncNitsUpdate()
-            }
-            return
-        }
-
+        // 未授权时绝不在系统降到 0 黑屏后强行拉回（避免反复「黑一下又亮屏」闪烁），仅平滑单向跟随同步外接屏
         if lastObservedBuiltInRaw >= 0 && abs(raw - lastObservedBuiltInRaw) > 0.004 {
             lastObservedBuiltInRaw = raw
             let slider = BrightnessCurve.builtInToSlider(raw, preventBlackout: preventBuiltInBlackout)
@@ -390,9 +456,7 @@ public final class MonitorLuxState: ObservableObject {
     }
 
     public func stepExternalVolume(delta: Int) {
-        audioCacheLock.lock()
-        let displays = cachedDisplaysForAudio
-        audioCacheLock.unlock()
+        let displays = audioCache.currentDisplays()
 
         guard let targetID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays) ?? externalDisplays.first?.id,
               let idx = externalDisplays.firstIndex(where: { $0.id == targetID }) else {
@@ -417,9 +481,7 @@ public final class MonitorLuxState: ObservableObject {
     }
 
     public func toggleExternalMute() {
-        audioCacheLock.lock()
-        let displays = cachedDisplaysForAudio
-        audioCacheLock.unlock()
+        let displays = audioCache.currentDisplays()
 
         guard let targetID = AudioOutputDetector.activeExternalAudioDisplayID(among: displays) ?? externalDisplays.first?.id,
               let idx = externalDisplays.firstIndex(where: { $0.id == targetID }) else {
@@ -540,16 +602,29 @@ public final class MonitorLuxState: ObservableObject {
         case .brightnessUp(let fine):
             let delta = fine ? step / 4 : step
             if let primary = externalDisplays.first {
-                setExternalBrightness(displayID: primary.id, slider: min(1.0, primary.sliderBrightness + delta), propagateSync: true, showHUD: true)
+                let target = min(1.0, primary.sliderBrightness + delta)
+                setExternalBrightness(displayID: primary.id, slider: target, propagateSync: true, showHUD: true)
             } else {
                 setBuiltInBrightness(slider: min(1.0, builtInSlider + delta), propagateSync: false, showHUD: true)
             }
         case .brightnessDown(let fine):
             let delta = fine ? step / 4 : step
             if let primary = externalDisplays.first {
-                setExternalBrightness(displayID: primary.id, slider: max(0.0, primary.sliderBrightness - delta), propagateSync: true, showHUD: true)
+                // 硬阻断：已经到底 (0.0，对应内置屏 ~2.8 nits 微亮余度) 时只展示 HUD，不再重复刷新亮度，绝不闪黑
+                if primary.sliderBrightness <= 0.0001 {
+                    let label = (primary.pipelineMode == .nativeHDRReference && primary.nits != nil)
+                        ? String(format: "%.0f nit", primary.nits!)
+                        : "0%"
+                    hud.showMeter(icon: "sun.min.fill", valueText: label, progress: 0.0, targetDisplayID: primary.id)
+                } else {
+                    setExternalBrightness(displayID: primary.id, slider: max(0.0, primary.sliderBrightness - delta), propagateSync: true, showHUD: true)
+                }
             } else {
-                setBuiltInBrightness(slider: max(0.0, builtInSlider - delta), propagateSync: false, showHUD: true)
+                if builtInSlider <= 0.0001 {
+                    hud.showMeter(icon: "sun.min.fill", valueText: "0%", progress: 0.0, targetDisplayID: builtInDisplay?.id)
+                } else {
+                    setBuiltInBrightness(slider: max(0.0, builtInSlider - delta), propagateSync: false, showHUD: true)
+                }
             }
         case .volumeUp(let fine):
             stepExternalVolume(delta: fine ? 2 : 6)

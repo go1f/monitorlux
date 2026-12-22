@@ -116,27 +116,48 @@ struct MonitorLuxCoreTests {
         #expect(MonitorVCP.validateWrite(code: 0x22, value: 0x12, profile: titan) == nil)
     }
 
-    @Test("笔记本与外接屏最低亮度防黑屏余度保护")
-    func builtInBlackoutPrevention() {
+    @Test("笔记本最低亮度防黑屏余度与 SDR 暗室深度延伸曲线")
+    func builtInBlackoutPreventionAndSDRDeepDimming() {
+        // MacBook 内置屏防黑屏余度 (0.08 ≈ 2.84 nits，绝不黑屏)
         let minVal = BrightnessCurve.sliderToBuiltIn(0.0, preventBlackout: true)
-        #expect(minVal >= 0.099)
+        #expect(minVal >= 0.079 && minVal <= 0.085)
         #expect(BrightnessCurve.builtInToSlider(minVal, preventBlackout: true) == 0.0)
         #expect(BrightnessCurve.sliderToBuiltIn(1.0, preventBlackout: true) == 1.0)
         #expect(BrightnessCurve.sliderToBuiltIn(0.0, preventBlackout: false) == 0.0)
-        #expect(BrightnessCurve.sliderToHardwareDDC(0.0, preventBlackout: true) == 5)
-        #expect(BrightnessCurve.sliderToHardwareDDC(1.0, preventBlackout: true) == 100)
+
+        // SDR 外接屏两段式无缝深度调暗（解决 AOC Nano IPS Black 硬件 0% 仍刺眼）
+        let low = BrightnessCurve.sliderToSDRCombined(0.0, perceptual: true, deepDimming: true)
+        #expect(low.hardwareDDC == 0)
+        #expect(abs(Double(low.lutScale) - BrightnessCurve.sdrMinLUTScale) < 0.01)
+
+        let split = BrightnessCurve.sliderToSDRCombined(BrightnessCurve.sdrHardwareSplit, perceptual: true, deepDimming: true)
+        #expect(split.hardwareDDC == 0)
+        #expect(abs(split.lutScale - 1.0) < 0.001)
+
+        let high = BrightnessCurve.sliderToSDRCombined(1.0, perceptual: true, deepDimming: true)
+        #expect(high.hardwareDDC == 100)
+        #expect(high.lutScale == 1.0)
+
+        // 暗室区和硬件区全段双向可逆
+        for i in 0...20 {
+            let s = Double(i) / 20.0
+            let c = BrightnessCurve.sliderToSDRCombined(s, perceptual: true, deepDimming: true)
+            let back = BrightnessCurve.sdrCombinedToSlider(hardwareDDC: c.hardwareDDC, lutScale: c.lutScale, perceptual: true, deepDimming: true)
+            #expect(abs(back - s) < 0.03)
+        }
     }
 
-    @Test("HDR 与 SDR 滑块全程有效且双向可逆")
+    @Test("HDR 与 SDR 滑块全程有效且超低暗室白点可逆")
     func hdrAndSdrCurves() {
+        #expect(BrightnessCurve.sliderToNativeHDR(0.0) <= 0.025)
         for i in 0...10 {
             let s = Double(i) / 10.0
             let ds = BrightnessCurve.sliderToNativeHDR(s)
             let back = BrightnessCurve.nativeHDRToSlider(ds)
             #expect(abs(back - s) < 0.01)
         }
-        #expect(BrightnessCurve.sliderToHardwareDDC(0.0, preventBlackout: false) == 0)
-        #expect(BrightnessCurve.sliderToHardwareDDC(1.0, preventBlackout: false) == 100)
+        #expect(BrightnessCurve.sliderToHardwareDDC(0.0, deepDimming: false) == 0)
+        #expect(BrightnessCurve.sliderToHardwareDDC(1.0, deepDimming: false) == 100)
     }
 
     private final class StressRecorder: @unchecked Sendable {

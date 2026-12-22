@@ -216,6 +216,25 @@ public final class DisplayBridge: @unchecked Sendable {
         CGDisplayRestoreColorSyncSettings()
     }
 
+    /// 逐屏精准设置 1D 硬件 Gamma LUT 缩放因子（仅用于 SDR 外接屏低于硬件 0% 背光时的暗室延伸，绝不影响其他屏幕）
+    /// - factor == 1.0: 还原该屏幕的纯正 1:1 线性表
+    /// - factor < 1.0: 仅压暗该目标屏幕输出（例如 AOC Nano IPS Black 硬件 0% 仍 ~70 nits 时可压低至 ~14 nits）
+    public func setDisplayLuminanceScale(displayID: CGDirectDisplayID, factor: Float) {
+        let clamped = max(0.18, min(1.0, factor))
+        let count = 256
+        var table = [CGGammaValue](repeating: 0, count: count)
+        for i in 0..<count {
+            let linear = Float(i) / Float(count - 1)
+            table[i] = linear * clamped
+        }
+        CGSetDisplayTransferByTable(displayID, UInt32(count), table, table, table)
+    }
+
+    /// 仅恢复单块屏幕为纯净 1:1 恒等表（不干扰其他屏幕）
+    public func restoreIdentityGamma(displayID: CGDirectDisplayID) {
+        setDisplayLuminanceScale(displayID: displayID, factor: 1.0)
+    }
+
     public func readColorProfile(displayID: CGDirectDisplayID) -> (name: String, choice: ColorProfileChoice) {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
               let info = ColorSyncDeviceCopyDeviceInfo(kColorSyncDisplayDeviceClass.takeUnretainedValue(), uuid)?.takeRetainedValue() as? [String: Any] else {

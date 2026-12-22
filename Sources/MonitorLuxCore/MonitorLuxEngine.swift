@@ -13,43 +13,86 @@ public enum BrightnessPipelineMode: String, Sendable {
 
 /// 亮度曲线与防黑屏保护计算
 public enum BrightnessCurve {
-    /// HDR 原生白点安全区间（0.14 留出暗室清晰余度，1.0 = 全亮，永不黑屏）
-    public static let hdrMinDS: Double = 0.14
+    /// HDR 原生白点安全区间（经实机测得：0.02 ≈ 4.5 nits 暗室极柔和且不黑屏，1.0 = 全亮）
+    public static let hdrMinDS: Double = 0.02
     public static let hdrMaxDS: Double = 1.00
 
-    /// SDR 硬件背光安全下限（保留 5% 可见余度，避免最低档过暗）
-    public static let sdrSafeMinPercent: Double = 5.0
+    /// SDR 两段式无缝超暗延伸切换点：
+    /// - slider >= 0.35: 纯物理硬件背光 VCP 0x10 (0% ~ 100%)，Gamma LUT 保持纯净 1.0
+    /// - slider <  0.35: 硬件背光保持 0%，无缝衔接单屏 1D 硬件 LUT 暗室延伸（1.0 -> 0.20），专治 AOC Nano IPS Black 最低背光依然刺眼
+    public static let sdrHardwareSplit: Double = 0.35
+    public static let sdrMinLUTScale: Double = 0.20
 
-    /// MacBook 内置屏防黑屏余度下限（0.10 = 10% 舒适暗室可见余度，远离 0% 黑屏线）
-    public static let builtInSafeMin: Double = 0.10
+    /// MacBook 内置屏防黑屏余度下限（经实机测得：0.08 ≈ 2.84 nits 暗室柔和微亮，远离 0.00 熄屏黑屏线）
+    public static let builtInSafeMin: Double = 0.08
 
     public static func sliderToNativeHDR(_ slider: Double) -> Float {
         let s = max(0.0, min(1.0, slider))
-        let mapped = hdrMinDS + (hdrMaxDS - hdrMinDS) * pow(s, 0.92)
+        let mapped = hdrMinDS + (hdrMaxDS - hdrMinDS) * pow(s, 0.88)
         return Float(max(0.0, min(1.0, mapped)))
     }
 
     public static func nativeHDRToSlider(_ dsValue: Float) -> Double {
         let v = max(hdrMinDS, min(hdrMaxDS, Double(dsValue)))
         let norm = (v - hdrMinDS) / (hdrMaxDS - hdrMinDS)
-        return max(0.0, min(1.0, pow(norm, 1.0 / 0.92)))
+        return max(0.0, min(1.0, pow(norm, 1.0 / 0.88)))
     }
 
-    public static func sliderToHardwareDDC(_ slider: Double, perceptual: Bool = true, preventBlackout: Bool = true) -> Int {
+    /// 将 SDR 滑块 (0.0...1.0) 拆分为 (物理背光 0..100, 单屏暗室 LUT 缩放 0.20..1.0)
+    public static func sliderToSDRCombined(
+        _ slider: Double,
+        perceptual: Bool = true,
+        deepDimming: Bool = true
+    ) -> (hardwareDDC: Int, lutScale: Float) {
         let s = max(0.0, min(1.0, slider))
-        let curved = perceptual ? pow(s, 1.45) : s
-        let minPct = preventBlackout ? sdrSafeMinPercent : 0.0
-        return Int((minPct + (100.0 - minPct) * curved).rounded())
+        guard deepDimming else {
+            let curved = perceptual ? pow(s, 1.35) : s
+            return (Int((curved * 100.0).rounded()), 1.0)
+        }
+        if s >= sdrHardwareSplit {
+            let norm = (s - sdrHardwareSplit) / (1.0 - sdrHardwareSplit)
+            let curved = perceptual ? pow(norm, 1.35) : norm
+            return (Int((curved * 100.0).rounded()), 1.0)
+        } else {
+            let norm = s / sdrHardwareSplit
+            let scale = sdrMinLUTScale + (1.0 - sdrMinLUTScale) * pow(norm, 1.15)
+            return (0, Float(max(sdrMinLUTScale, min(1.0, scale))))
+        }
     }
 
-    public static func hardwareDDCToSlider(_ ddc: Int, perceptual: Bool = true, preventBlackout: Bool = true) -> Double {
-        let minPct = preventBlackout ? sdrSafeMinPercent : 0.0
-        let v = max(minPct, min(100.0, Double(ddc)))
-        let norm = (v - minPct) / (100.0 - minPct)
-        return perceptual ? pow(norm, 1.0 / 1.45) : norm
+    /// 将 (物理背光 0..100, 单屏 LUT 缩放) 反向还原为 SDR 滑块 (0.0...1.0)
+    public static func sdrCombinedToSlider(
+        hardwareDDC: Int,
+        lutScale: Float = 1.0,
+        perceptual: Bool = true,
+        deepDimming: Bool = true
+    ) -> Double {
+        let hw = max(0, min(100, hardwareDDC))
+        let lut = max(sdrMinLUTScale, min(1.0, Double(lutScale)))
+        guard deepDimming else {
+            let norm = Double(hw) / 100.0
+            return perceptual ? pow(norm, 1.0 / 1.35) : norm
+        }
+        if hw > 0 || lut >= 0.99 {
+            let norm = Double(hw) / 100.0
+            let inv = perceptual ? pow(norm, 1.0 / 1.35) : norm
+            return max(sdrHardwareSplit, min(1.0, sdrHardwareSplit + (1.0 - sdrHardwareSplit) * inv))
+        } else {
+            let norm = (lut - sdrMinLUTScale) / (1.0 - sdrMinLUTScale)
+            let inv = pow(max(0.0, norm), 1.0 / 1.15)
+            return max(0.0, min(sdrHardwareSplit, inv * sdrHardwareSplit))
+        }
     }
 
-    /// 笔记本屏幕防黑屏映射：滑块到底 0.0 仍停在 builtInSafeMin (10%) 余度，绝不黑屏
+    public static func sliderToHardwareDDC(_ slider: Double, perceptual: Bool = true, deepDimming: Bool = true) -> Int {
+        sliderToSDRCombined(slider, perceptual: perceptual, deepDimming: deepDimming).hardwareDDC
+    }
+
+    public static func hardwareDDCToSlider(_ ddc: Int, perceptual: Bool = true, deepDimming: Bool = true) -> Double {
+        sdrCombinedToSlider(hardwareDDC: ddc, lutScale: 1.0, perceptual: perceptual, deepDimming: deepDimming)
+    }
+
+    /// 笔记本屏幕防黑屏映射：滑块到底 0.0 仍停在 builtInSafeMin (0.08 ≈ 2.84 nits) 柔和可见余度，绝不黑屏
     public static func sliderToBuiltIn(_ slider: Double, preventBlackout: Bool) -> Float {
         let s = max(0.0, min(1.0, slider))
         guard preventBlackout else { return Float(s) }
@@ -172,7 +215,7 @@ public final class MonitorLuxEngine: @unchecked Sendable {
         for display: DisplayInfo,
         slider: Double,
         clearGammaIfNeeded: Bool = false
-    ) -> (mode: BrightnessPipelineMode, hardwarePercent: Int?) {
+    ) -> (mode: BrightnessPipelineMode, hardwarePercent: Int?, lutScale: Float) {
         let clamped = max(0.0, min(1.0, slider))
         let mode = activePipeline(for: display)
 
@@ -180,27 +223,26 @@ public final class MonitorLuxEngine: @unchecked Sendable {
         case .builtInSafeNative:
             let safeVal = BrightnessCurve.sliderToBuiltIn(clamped, preventBlackout: preventBuiltInBlackout)
             bridge.setNativeBrightness(displayID: display.id, value: safeVal)
-            return (.builtInSafeNative, nil)
+            return (.builtInSafeNative, nil, 1.0)
 
         case .nativeHDRReference:
             if clearGammaIfNeeded {
-                bridge.restoreCleanGamma()
+                bridge.restoreIdentityGamma(displayID: display.id)
             }
             let ds = BrightnessCurve.sliderToNativeHDR(clamped)
             bridge.setNativeBrightness(displayID: display.id, value: ds)
-            return (.nativeHDRReference, nil)
+            return (.nativeHDRReference, nil, 1.0)
 
         case .hardwareDDC:
-            if clearGammaIfNeeded {
-                bridge.restoreCleanGamma()
-            }
-            let hw = BrightnessCurve.sliderToHardwareDDC(
+            let combined = BrightnessCurve.sliderToSDRCombined(
                 clamped,
                 perceptual: usePerceptualSDRCurve,
-                preventBlackout: preventBuiltInBlackout
+                deepDimming: true
             )
-            ddcWriter.submit(key: WriteKey(displayID: display.id, kind: 0), value: hw)
-            return (.hardwareDDC, hw)
+            // 仅对目标 SDR 外接屏应用暗室 1D LUT（>= 35% 恢复纯正 1.0 表；绝不影响内置屏与其他屏幕）
+            bridge.setDisplayLuminanceScale(displayID: display.id, factor: combined.lutScale)
+            ddcWriter.submit(key: WriteKey(displayID: display.id, kind: 0), value: combined.hardwareDDC)
+            return (.hardwareDDC, combined.hardwareDDC, combined.lutScale)
         }
     }
 
@@ -265,23 +307,25 @@ public final class MonitorLuxEngine: @unchecked Sendable {
 
         if let targetSlider = preset.suggestedSlider {
             if preset.macHDREnabled {
-                bridge.restoreCleanGamma()
+                bridge.restoreIdentityGamma(displayID: display.id)
                 let ds = BrightnessCurve.sliderToNativeHDR(targetSlider)
                 bridge.setNativeBrightness(displayID: display.id, value: ds)
             } else if let ch = ddcPool.channel(for: display.id), ch.isAvailableFast {
-                let hw = BrightnessCurve.sliderToHardwareDDC(
+                let combined = BrightnessCurve.sliderToSDRCombined(
                     targetSlider,
                     perceptual: usePerceptualSDRCurve,
-                    preventBlackout: preventBuiltInBlackout
+                    deepDimming: true
                 )
+                bridge.setDisplayLuminanceScale(displayID: display.id, factor: combined.lutScale)
                 try? ch.writeSync(
                     code: MonitorVCP.brightness,
-                    value: UInt16(hw),
+                    value: UInt16(combined.hardwareDDC),
                     via99: ch.profile.usesMstar99Protocol,
                     verify: true
                 )
             }
+        } else {
+            bridge.restoreIdentityGamma(displayID: display.id)
         }
-        bridge.restoreCleanGamma()
     }
 }
