@@ -1,10 +1,13 @@
 /*
- * MonitorLuxAudio.c — Lightweight, zero-lock real-time CoreAudio HAL AudioServerPlugIn
+ * MonitorLuxAudio.c — Pure Output-Only, Zero-Permission CoreAudio HAL AudioServerPlugIn
  *
- * Exposes a virtual stereo output + loopback input device with native macOS Master
- * Volume & Mute controls so macOS natively unlocks Control Center sliders, F10/F11/F12
- * volume keys, and the native macOS volume pill HUD for external monitors — with ZERO
- * Accessibility / System Protection Override permissions required.
+ * Architecture:
+ * - Exposes ONLY a stereo Output stream + native Master Volume & Mute controls (ZERO Input streams).
+ * - Never triggers macOS Microphone TCC permission, never shows the orange mic indicator,
+ *   never hijacks default microphone, and never requires Accessibility / System Protection Override.
+ * - Captures mixed Float32 stereo frames in WriteMix into a lock-free monotonic ring buffer and
+ *   serves them to MonitorLux.app via CoreAudio's official custom CFPropertyList (CFData) property
+ *   ('MLXP'), avoiding all microphone TCC zeroing while remaining 100% sandbox-safe inside coreaudiod.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -19,19 +22,21 @@
 
 #pragma mark - Constants & Object IDs
 
-#define kPlugIn_BundleID            "io.github.go1f.monitorlux.audio"
-#define kDevice_UID                 "io.github.go1f.monitorlux.audio.device"
-#define kDevice_ModelUID            "io.github.go1f.monitorlux.audio.model"
-#define kDevice_Manufacturer        "MonitorLux"
-#define kDevice_DefaultName         "MonitorLux Audio"
+#define kPlugIn_BundleID               "io.github.go1f.monitorlux.audio"
+#define kDevice_UID                    "io.github.go1f.monitorlux.audio.device"
+#define kDevice_ModelUID               "io.github.go1f.monitorlux.audio.model"
+#define kDevice_Manufacturer           "MonitorLux"
+#define kDevice_DefaultName            "MonitorLux Audio"
 
-// Custom settable CFString property allowing MonitorLux.app to display the active monitor's name
+// Custom properties exposed on kObjectID_Device:
+// 'MLXN' (CFString, settable): updates display name dynamically (e.g. "P275MV MAX (MonitorLux)")
+// 'MLXP' (CFPropertyList / CFData, read-only): drains newly mixed Float32 stereo PCM frames
 #define kMonitorLuxPropertyDeviceName  'MLXN'
+#define kMonitorLuxPropertyAudioPull   'MLXP'
 
 enum {
     kObjectID_PlugIn               = kAudioObjectPlugInObject, // 1
     kObjectID_Device               = 2,
-    kObjectID_Stream_Input         = 3,
     kObjectID_Stream_Output        = 4,
     kObjectID_Volume_Output_Master = 5,
     kObjectID_Mute_Output_Master   = 6
@@ -43,18 +48,13 @@ enum {
 #define kZeroTimeStampPeriod       16384U
 #define kRingBufferFrames          32768U
 #define kRingBufferMask            (kRingBufferFrames - 1U)
+#define kMaxPullFrames             2048U
 
 #define kVolume_MinDB              (-60.0f)
 #define kVolume_MaxDB              (0.0f)
 
 static const Float64 kSupportedSampleRates[] = { 44100.0, 48000.0, 96000.0 };
 #define kNumSupportedSampleRates   ((UInt32)(sizeof(kSupportedSampleRates) / sizeof(kSupportedSampleRates[0])))
-
-// Factory UUID: 9E4F7A21-6C38-4B1D-8E5F-1A2B3C4D5E6F
-#define kMonitorLuxAudio_FactoryUUID \
-    CFUUIDGetConstantUUIDWithBytes(NULL, \
-        0x9E, 0x4F, 0x7A, 0x21, 0x6C, 0x38, 0x4B, 0x1D, \
-        0x8E, 0x5F, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E, 0x6F)
 
 #pragma mark - Driver Global State
 
@@ -70,17 +70,17 @@ static _Atomic uint32_t             gIOIsRunning = 0;
 static mach_timebase_info_data_t    gTimebase = { 1, 1 };
 static Float64                      gSampleRate = 48000.0;
 static _Atomic uint64_t             gAnchorHostTime = 0;
-static _Atomic uint64_t             gHostTicksPerFrameBits = 0; // Float64 stored bit-cast
+static _Atomic uint64_t             gHostTicksPerFrameBits = 0;
 static _Atomic uint64_t             gClockSeed = 1;
 
-// Native Volume & Mute controls (lock-free readable, mutex-serialized notifications)
-static _Atomic uint32_t             gVolumeScalarBits = 0; // Float32 stored bit-cast (init 0.50f)
+// Native Volume & Mute controls
+static _Atomic uint32_t             gVolumeScalarBits = 0;
 static _Atomic uint32_t             gIsMuted = 0;
 
-// Lock-free stereo Float32 loopback ring buffer
+// Lock-free monotonic stereo Float32 SPSC ring buffer (Producer: WriteMix, Consumer: 'MLXP' pull)
 static float                        gRingBuffer[kRingBufferFrames * kNumChannels];
-static _Atomic uint64_t             gLastWrittenEndFrame = 0;
-static _Atomic uint32_t             gHasWrittenAudio = 0;
+static _Atomic uint64_t             gWriteFrames = 0;
+static _Atomic uint64_t             gReadFrames  = 0;
 
 static inline uint32_t floatToBits(float f) {
     uint32_t b = 0;
@@ -263,8 +263,8 @@ static OSStatus MonitorLux_Initialize(AudioServerPlugInDriverRef inDriver, Audio
     atomic_store_explicit(&gVolumeScalarBits, floatToBits(0.50f), memory_order_release);
     atomic_store_explicit(&gIsMuted, 0U, memory_order_release);
     memset(gRingBuffer, 0, sizeof(gRingBuffer));
-    atomic_store_explicit(&gLastWrittenEndFrame, 0ULL, memory_order_release);
-    atomic_store_explicit(&gHasWrittenAudio, 0U, memory_order_release);
+    atomic_store_explicit(&gWriteFrames, 0ULL, memory_order_release);
+    atomic_store_explicit(&gReadFrames, 0ULL, memory_order_release);
     updateTimingForSampleRateLocked(48000.0);
     pthread_mutex_unlock(&gStateMutex);
     return kAudioHardwareNoError;
@@ -302,7 +302,8 @@ static OSStatus MonitorLux_PerformDeviceConfigurationChange(AudioServerPlugInDri
     pthread_mutex_lock(&gStateMutex);
     updateTimingForSampleRateLocked(newRate);
     memset(gRingBuffer, 0, sizeof(gRingBuffer));
-    atomic_store_explicit(&gHasWrittenAudio, 0U, memory_order_release);
+    atomic_store_explicit(&gWriteFrames, 0ULL, memory_order_release);
+    atomic_store_explicit(&gReadFrames, 0ULL, memory_order_release);
     pthread_mutex_unlock(&gStateMutex);
     return kAudioHardwareNoError;
 }
@@ -312,7 +313,7 @@ static OSStatus MonitorLux_AbortDeviceConfigurationChange(AudioServerPlugInDrive
     return kAudioHardwareNoError;
 }
 
-#pragma mark - Property Helpers per Object
+#pragma mark - Property Helpers
 
 static Boolean hasPlugInProperty(const AudioObjectPropertyAddress* addr) {
     switch (addr->mSelector) {
@@ -339,6 +340,7 @@ static Boolean hasDeviceProperty(const AudioObjectPropertyAddress* addr) {
         case kAudioObjectPropertyManufacturer:
         case kAudioObjectPropertyCustomPropertyInfoList:
         case kMonitorLuxPropertyDeviceName:
+        case kMonitorLuxPropertyAudioPull:
         case kAudioDevicePropertyDeviceUID:
         case kAudioDevicePropertyModelUID:
         case kAudioDevicePropertyTransportType:
@@ -433,7 +435,6 @@ static Boolean MonitorLux_HasProperty(AudioServerPlugInDriverRef inDriver, Audio
     switch (inObjectID) {
         case kObjectID_PlugIn:               return hasPlugInProperty(inAddress);
         case kObjectID_Device:               return hasDeviceProperty(inAddress);
-        case kObjectID_Stream_Input:
         case kObjectID_Stream_Output:        return hasStreamProperty(inAddress);
         case kObjectID_Volume_Output_Master: return hasVolumeControlProperty(inAddress);
         case kObjectID_Mute_Output_Master:   return hasMuteControlProperty(inAddress);
@@ -457,7 +458,6 @@ static OSStatus MonitorLux_IsPropertySettable(AudioServerPlugInDriverRef inDrive
                 *outIsSettable = true;
             }
             break;
-        case kObjectID_Stream_Input:
         case kObjectID_Stream_Output:
             if (inAddress->mSelector == kAudioStreamPropertyVirtualFormat ||
                 inAddress->mSelector == kAudioStreamPropertyPhysicalFormat) {
@@ -522,16 +522,14 @@ static OSStatus MonitorLux_GetPropertyDataSize(AudioServerPlugInDriverRef inDriv
                 case kAudioDevicePropertyDeviceUID:
                 case kAudioDevicePropertyModelUID:
                     *outDataSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+                case kMonitorLuxPropertyAudioPull:
+                    *outDataSize = sizeof(CFPropertyListRef); return kAudioHardwareNoError;
                 case kAudioObjectPropertyCustomPropertyInfoList:
-                    *outDataSize = sizeof(AudioServerPlugInCustomPropertyInfo); return kAudioHardwareNoError;
+                    *outDataSize = 2U * sizeof(AudioServerPlugInCustomPropertyInfo); return kAudioHardwareNoError;
                 case kAudioObjectPropertyOwnedObjects:
-                    if (inAddress->mScope == kAudioObjectPropertyScopeInput) {
-                        *outDataSize = 1U * sizeof(AudioObjectID);
-                    } else if (inAddress->mScope == kAudioObjectPropertyScopeOutput) {
-                        *outDataSize = 3U * sizeof(AudioObjectID);
-                    } else {
-                        *outDataSize = 4U * sizeof(AudioObjectID);
-                    }
+                    *outDataSize = (inAddress->mScope == kAudioObjectPropertyScopeInput)
+                        ? 0U
+                        : (3U * sizeof(AudioObjectID));
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyControlList:
                     *outDataSize = (inAddress->mScope == kAudioObjectPropertyScopeInput)
@@ -539,8 +537,8 @@ static OSStatus MonitorLux_GetPropertyDataSize(AudioServerPlugInDriverRef inDriv
                         : (2U * sizeof(AudioObjectID));
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyStreams:
-                    *outDataSize = (inAddress->mScope == kAudioObjectPropertyScopeGlobal)
-                        ? (2U * sizeof(AudioObjectID))
+                    *outDataSize = (inAddress->mScope == kAudioObjectPropertyScopeInput)
+                        ? 0U
                         : (1U * sizeof(AudioObjectID));
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyTransportType:
@@ -560,15 +558,19 @@ static OSStatus MonitorLux_GetPropertyDataSize(AudioServerPlugInDriverRef inDriv
                 case kAudioDevicePropertyAvailableNominalSampleRates:
                     *outDataSize = kNumSupportedSampleRates * sizeof(AudioValueRange); return kAudioHardwareNoError;
                 case kAudioDevicePropertyPreferredChannelsForStereo:
-                    *outDataSize = 2U * sizeof(UInt32); return kAudioHardwareNoError;
+                    *outDataSize = (inAddress->mScope == kAudioObjectPropertyScopeInput)
+                        ? 0U
+                        : (2U * sizeof(UInt32));
+                    return kAudioHardwareNoError;
                 case kAudioDevicePropertyPreferredChannelLayout:
-                    *outDataSize = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + kNumChannels * sizeof(AudioChannelDescription));
+                    *outDataSize = (inAddress->mScope == kAudioObjectPropertyScopeInput)
+                        ? 0U
+                        : (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + kNumChannels * sizeof(AudioChannelDescription));
                     return kAudioHardwareNoError;
                 default:
                     return kAudioHardwareUnknownPropertyError;
             }
 
-        case kObjectID_Stream_Input:
         case kObjectID_Stream_Output:
             switch (inAddress->mSelector) {
                 case kAudioObjectPropertyBaseClass:
@@ -631,6 +633,37 @@ static OSStatus MonitorLux_GetPropertyDataSize(AudioServerPlugInDriverRef inDriv
         default:
             return kAudioHardwareBadObjectError;
     }
+}
+
+static CFDataRef drainAudioFramesToCFData(void) {
+    uint64_t w = atomic_load_explicit(&gWriteFrames, memory_order_acquire);
+    uint64_t r = atomic_load_explicit(&gReadFrames, memory_order_relaxed);
+    if (w <= r) {
+        return CFDataCreate(kCFAllocatorDefault, NULL, 0);
+    }
+
+    uint64_t avail = w - r;
+    if (avail > (kRingBufferFrames - 2048U)) {
+        // Consumer fell far behind (e.g. sleep/wake) — snap to recent frames cleanly
+        r = w - 1024ULL;
+        avail = 1024ULL;
+    }
+
+    uint32_t count = (avail > kMaxPullFrames) ? kMaxPullFrames : (uint32_t)avail;
+    float tmp[kMaxPullFrames * kNumChannels];
+    uint32_t offset = (uint32_t)(r & kRingBufferMask);
+    uint32_t firstPart = kRingBufferFrames - offset;
+
+    if (firstPart >= count) {
+        memcpy(tmp, &gRingBuffer[offset * kNumChannels], (size_t)count * kBytesPerFrame);
+    } else {
+        uint32_t secondPart = count - firstPart;
+        memcpy(tmp, &gRingBuffer[offset * kNumChannels], (size_t)firstPart * kBytesPerFrame);
+        memcpy(&tmp[firstPart * kNumChannels], &gRingBuffer[0], (size_t)secondPart * kBytesPerFrame);
+    }
+
+    atomic_store_explicit(&gReadFrames, r + (uint64_t)count, memory_order_release);
+    return CFDataCreate(kCFAllocatorDefault, (const UInt8*)tmp, (CFIndex)((size_t)count * kBytesPerFrame));
 }
 
 static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, UInt32 inQualifierDataSize, const void* inQualifierData, UInt32 inDataSize, UInt32* outDataSize, void* outData) {
@@ -719,38 +752,36 @@ static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
                     *outDataSize = sizeof(CFStringRef);
                     return kAudioHardwareNoError;
                 }
+                case kMonitorLuxPropertyAudioPull: {
+                    if (inDataSize < sizeof(CFPropertyListRef)) return kAudioHardwareBadPropertySizeError;
+                    *((CFPropertyListRef*)outData) = drainAudioFramesToCFData();
+                    *outDataSize = sizeof(CFPropertyListRef);
+                    return kAudioHardwareNoError;
+                }
                 case kAudioObjectPropertyManufacturer:
                     if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
                     *((CFStringRef*)outData) = CFSTR(kDevice_Manufacturer);
                     *outDataSize = sizeof(CFStringRef);
                     return kAudioHardwareNoError;
                 case kAudioObjectPropertyCustomPropertyInfoList: {
-                    if (inDataSize < sizeof(AudioServerPlugInCustomPropertyInfo)) return kAudioHardwareBadPropertySizeError;
-                    AudioServerPlugInCustomPropertyInfo info;
-                    info.mSelector          = kMonitorLuxPropertyDeviceName;
-                    info.mPropertyDataType  = kAudioServerPlugInCustomPropertyDataTypeCFString;
-                    info.mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone;
-                    *((AudioServerPlugInCustomPropertyInfo*)outData) = info;
-                    *outDataSize = sizeof(AudioServerPlugInCustomPropertyInfo);
+                    AudioServerPlugInCustomPropertyInfo list[2] = {
+                        { kMonitorLuxPropertyDeviceName, kAudioServerPlugInCustomPropertyDataTypeCFString,       kAudioServerPlugInCustomPropertyDataTypeNone },
+                        { kMonitorLuxPropertyAudioPull,  kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone }
+                    };
+                    UInt32 maxItems = inDataSize / sizeof(AudioServerPlugInCustomPropertyInfo);
+                    UInt32 toCopy = 2U < maxItems ? 2U : maxItems;
+                    memcpy(outData, list, toCopy * sizeof(AudioServerPlugInCustomPropertyInfo));
+                    *outDataSize = toCopy * sizeof(AudioServerPlugInCustomPropertyInfo);
                     return kAudioHardwareNoError;
                 }
                 case kAudioObjectPropertyOwnedObjects: {
-                    AudioObjectID objs[4];
-                    UInt32 count = 0;
                     if (inAddress->mScope == kAudioObjectPropertyScopeInput) {
-                        objs[count++] = kObjectID_Stream_Input;
-                    } else if (inAddress->mScope == kAudioObjectPropertyScopeOutput) {
-                        objs[count++] = kObjectID_Stream_Output;
-                        objs[count++] = kObjectID_Volume_Output_Master;
-                        objs[count++] = kObjectID_Mute_Output_Master;
-                    } else {
-                        objs[count++] = kObjectID_Stream_Input;
-                        objs[count++] = kObjectID_Stream_Output;
-                        objs[count++] = kObjectID_Volume_Output_Master;
-                        objs[count++] = kObjectID_Mute_Output_Master;
+                        *outDataSize = 0;
+                        return kAudioHardwareNoError;
                     }
+                    AudioObjectID objs[3] = { kObjectID_Stream_Output, kObjectID_Volume_Output_Master, kObjectID_Mute_Output_Master };
                     UInt32 maxItems = inDataSize / sizeof(AudioObjectID);
-                    UInt32 toCopy = count < maxItems ? count : maxItems;
+                    UInt32 toCopy = 3U < maxItems ? 3U : maxItems;
                     memcpy(outData, objs, toCopy * sizeof(AudioObjectID));
                     *outDataSize = toCopy * sizeof(AudioObjectID);
                     return kAudioHardwareNoError;
@@ -809,25 +840,17 @@ static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
                 case kAudioDevicePropertyDeviceCanBeDefaultDevice:
                 case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
                     if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-                    // Never allow macOS to auto-select loopback stream as default microphone
                     *((UInt32*)outData) = (inAddress->mScope == kAudioObjectPropertyScopeInput) ? 0U : 1U;
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyStreams: {
-                    AudioObjectID streams[2];
-                    UInt32 count = 0;
                     if (inAddress->mScope == kAudioObjectPropertyScopeInput) {
-                        streams[count++] = kObjectID_Stream_Input;
-                    } else if (inAddress->mScope == kAudioObjectPropertyScopeOutput) {
-                        streams[count++] = kObjectID_Stream_Output;
-                    } else {
-                        streams[count++] = kObjectID_Stream_Input;
-                        streams[count++] = kObjectID_Stream_Output;
+                        *outDataSize = 0;
+                        return kAudioHardwareNoError;
                     }
-                    UInt32 maxItems = inDataSize / sizeof(AudioObjectID);
-                    UInt32 toCopy = count < maxItems ? count : maxItems;
-                    memcpy(outData, streams, toCopy * sizeof(AudioObjectID));
-                    *outDataSize = toCopy * sizeof(AudioObjectID);
+                    if (inDataSize < sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+                    *((AudioObjectID*)outData) = kObjectID_Stream_Output;
+                    *outDataSize = sizeof(AudioObjectID);
                     return kAudioHardwareNoError;
                 }
                 case kAudioDevicePropertyNominalSampleRate:
@@ -849,12 +872,20 @@ static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
                     return kAudioHardwareNoError;
                 }
                 case kAudioDevicePropertyPreferredChannelsForStereo:
+                    if (inAddress->mScope == kAudioObjectPropertyScopeInput) {
+                        *outDataSize = 0;
+                        return kAudioHardwareNoError;
+                    }
                     if (inDataSize < 2U * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
                     ((UInt32*)outData)[0] = 1;
                     ((UInt32*)outData)[1] = 2;
                     *outDataSize = 2U * sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioDevicePropertyPreferredChannelLayout: {
+                    if (inAddress->mScope == kAudioObjectPropertyScopeInput) {
+                        *outDataSize = 0;
+                        return kAudioHardwareNoError;
+                    }
                     UInt32 needed = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + kNumChannels * sizeof(AudioChannelDescription));
                     if (inDataSize < needed) return kAudioHardwareBadPropertySizeError;
                     AudioChannelLayout* layout = (AudioChannelLayout*)outData;
@@ -876,9 +907,7 @@ static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
                     return kAudioHardwareUnknownPropertyError;
             }
 
-        case kObjectID_Stream_Input:
-        case kObjectID_Stream_Output: {
-            Boolean isInput = (inObjectID == kObjectID_Stream_Input);
+        case kObjectID_Stream_Output:
             switch (inAddress->mSelector) {
                 case kAudioObjectPropertyBaseClass:
                     if (inDataSize < sizeof(AudioClassID)) return kAudioHardwareBadPropertySizeError;
@@ -902,12 +931,12 @@ static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
                     return kAudioHardwareNoError;
                 case kAudioStreamPropertyDirection:
                     if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-                    *((UInt32*)outData) = isInput ? 1U : 0U;
+                    *((UInt32*)outData) = 0; // Output
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioStreamPropertyTerminalType:
                     if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-                    *((UInt32*)outData) = isInput ? kAudioStreamTerminalTypeUnknown : kAudioStreamTerminalTypeSpeaker;
+                    *((UInt32*)outData) = kAudioStreamTerminalTypeSpeaker;
                     *outDataSize = sizeof(UInt32);
                     return kAudioHardwareNoError;
                 case kAudioStreamPropertyStartingChannel:
@@ -944,7 +973,6 @@ static OSStatus MonitorLux_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
                 default:
                     return kAudioHardwareUnknownPropertyError;
             }
-        }
 
         case kObjectID_Volume_Output_Master:
             switch (inAddress->mSelector) {
@@ -1090,7 +1118,6 @@ static OSStatus MonitorLux_SetPropertyData(AudioServerPlugInDriverRef inDriver, 
             }
             return kAudioHardwareUnsupportedOperationError;
 
-        case kObjectID_Stream_Input:
         case kObjectID_Stream_Output:
             if (inAddress->mSelector == kAudioStreamPropertyVirtualFormat ||
                 inAddress->mSelector == kAudioStreamPropertyPhysicalFormat) {
@@ -1166,7 +1193,7 @@ static OSStatus MonitorLux_SetPropertyData(AudioServerPlugInDriverRef inDriver, 
     }
 }
 
-#pragma mark - IO Operations (Real-Time Lock-Free)
+#pragma mark - IO Operations (Real-Time Lock-Free Output Only)
 
 static OSStatus MonitorLux_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID) {
     (void)inClientID;
@@ -1176,8 +1203,8 @@ static OSStatus MonitorLux_StartIO(AudioServerPlugInDriverRef inDriver, AudioObj
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientCount == 0) {
         memset(gRingBuffer, 0, sizeof(gRingBuffer));
-        atomic_store_explicit(&gLastWrittenEndFrame, 0ULL, memory_order_release);
-        atomic_store_explicit(&gHasWrittenAudio, 0U, memory_order_release);
+        atomic_store_explicit(&gWriteFrames, 0ULL, memory_order_release);
+        atomic_store_explicit(&gReadFrames, 0ULL, memory_order_release);
         atomic_store_explicit(&gAnchorHostTime, mach_absolute_time(), memory_order_release);
         atomic_store_explicit(&gIOIsRunning, 1U, memory_order_release);
     }
@@ -1196,7 +1223,8 @@ static OSStatus MonitorLux_StopIO(AudioServerPlugInDriverRef inDriver, AudioObje
         gIOClientCount -= 1;
         if (gIOClientCount == 0) {
             atomic_store_explicit(&gIOIsRunning, 0U, memory_order_release);
-            atomic_store_explicit(&gHasWrittenAudio, 0U, memory_order_release);
+            atomic_store_explicit(&gWriteFrames, 0ULL, memory_order_release);
+            atomic_store_explicit(&gReadFrames, 0ULL, memory_order_release);
             memset(gRingBuffer, 0, sizeof(gRingBuffer));
         }
     }
@@ -1234,8 +1262,7 @@ static OSStatus MonitorLux_WillDoIOOperation(AudioServerPlugInDriverRef inDriver
     if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device) {
         return kAudioHardwareBadObjectError;
     }
-    Boolean willDo = (inOperationID == kAudioServerPlugInIOOperationWriteMix ||
-                      inOperationID == kAudioServerPlugInIOOperationReadInput);
+    Boolean willDo = (inOperationID == kAudioServerPlugInIOOperationWriteMix);
     if (outWillDo != NULL)        *outWillDo = willDo;
     if (outWillDoInPlace != NULL) *outWillDoInPlace = true;
     return kAudioHardwareNoError;
@@ -1247,17 +1274,17 @@ static OSStatus MonitorLux_BeginIOOperation(AudioServerPlugInDriverRef inDriver,
 }
 
 static OSStatus MonitorLux_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, AudioObjectID inStreamObjectID, UInt32 inClientID, UInt32 inOperationID, UInt32 inIOBufferFrameSize, const AudioServerPlugInIOCycleInfo* inIOCycleInfo, void* ioMainBuffer, void* ioSecondaryBuffer) {
-    (void)inStreamObjectID; (void)inClientID; (void)ioSecondaryBuffer;
-    if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device || ioMainBuffer == NULL || inIOCycleInfo == NULL) {
+    (void)inStreamObjectID; (void)inClientID; (void)inIOCycleInfo; (void)ioSecondaryBuffer;
+    if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device || ioMainBuffer == NULL) {
         return kAudioHardwareBadObjectError;
     }
 
-    float* buf = (float*)ioMainBuffer;
-
     if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
-        uint64_t startFrame = (uint64_t)inIOCycleInfo->mOutputTime.mSampleTime;
-        uint32_t offset = (uint32_t)(startFrame & kRingBufferMask);
+        const float* buf = (const float*)ioMainBuffer;
+        uint64_t w = atomic_load_explicit(&gWriteFrames, memory_order_relaxed);
+        uint32_t offset = (uint32_t)(w & kRingBufferMask);
         uint32_t firstPart = kRingBufferFrames - offset;
+
         if (firstPart >= inIOBufferFrameSize) {
             memcpy(&gRingBuffer[offset * kNumChannels], buf, (size_t)inIOBufferFrameSize * kBytesPerFrame);
         } else {
@@ -1265,37 +1292,7 @@ static OSStatus MonitorLux_DoIOOperation(AudioServerPlugInDriverRef inDriver, Au
             memcpy(&gRingBuffer[offset * kNumChannels], buf, (size_t)firstPart * kBytesPerFrame);
             memcpy(&gRingBuffer[0], &buf[firstPart * kNumChannels], (size_t)secondPart * kBytesPerFrame);
         }
-        atomic_store_explicit(&gLastWrittenEndFrame, startFrame + (uint64_t)inIOBufferFrameSize, memory_order_release);
-        atomic_store_explicit(&gHasWrittenAudio, 1U, memory_order_release);
-        return kAudioHardwareNoError;
-    }
-
-    if (inOperationID == kAudioServerPlugInIOOperationReadInput) {
-        uint32_t hasAudio = atomic_load_explicit(&gHasWrittenAudio, memory_order_acquire);
-        uint64_t lastEnd  = atomic_load_explicit(&gLastWrittenEndFrame, memory_order_acquire);
-        uint64_t inStart  = (uint64_t)inIOCycleInfo->mInputTime.mSampleTime;
-        uint64_t inEnd    = inStart + (uint64_t)inIOBufferFrameSize;
-
-        // Output pure silence when no playback stream has written covering this sample window
-        if (!hasAudio || inStart >= lastEnd || (lastEnd - inStart) > kRingBufferFrames) {
-            memset(buf, 0, (size_t)inIOBufferFrameSize * kBytesPerFrame);
-            return kAudioHardwareNoError;
-        }
-
-        uint32_t validFrames = (inEnd <= lastEnd) ? inIOBufferFrameSize : (uint32_t)(lastEnd - inStart);
-        uint32_t offset = (uint32_t)(inStart & kRingBufferMask);
-        uint32_t firstPart = kRingBufferFrames - offset;
-        if (firstPart >= validFrames) {
-            memcpy(buf, &gRingBuffer[offset * kNumChannels], (size_t)validFrames * kBytesPerFrame);
-        } else {
-            uint32_t secondPart = validFrames - firstPart;
-            memcpy(buf, &gRingBuffer[offset * kNumChannels], (size_t)firstPart * kBytesPerFrame);
-            memcpy(&buf[firstPart * kNumChannels], &gRingBuffer[0], (size_t)secondPart * kBytesPerFrame);
-        }
-        if (validFrames < inIOBufferFrameSize) {
-            memset(&buf[validFrames * kNumChannels], 0, (size_t)(inIOBufferFrameSize - validFrames) * kBytesPerFrame);
-        }
-        return kAudioHardwareNoError;
+        atomic_store_explicit(&gWriteFrames, w + (uint64_t)inIOBufferFrameSize, memory_order_release);
     }
 
     return kAudioHardwareNoError;

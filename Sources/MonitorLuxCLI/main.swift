@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import MonitorLuxCore
 
-let appVersion = "2.1.0"
+let appVersion = "2.1.1"
 let engine = MonitorLuxEngine()
 let rawArgs = Array(CommandLine.arguments.dropFirst())
 
@@ -365,9 +365,10 @@ case "audio-driver":
     case "status":
         let installed = AudioProxyBridge.isDriverInstalled()
         let loaded = AudioProxyBridge.isDriverLoaded()
+        let upToDate = AudioProxyBridge.isDriverUpToDate()
         let bundled = AudioProxyBridge.bundledDriverURL()?.path ?? "not found"
         print("MonitorLuxAudio.driver installed: \(installed ? "yes" : "no") (\(AudioProxyBridge.driverInstallPath))")
-        print("CoreAudio HAL driver loaded:      \(loaded ? "yes" : "no")")
+        print("CoreAudio HAL driver loaded:      \(loaded ? "yes" : "no") (v2.1.1 zero-mic pull: \(upToDate ? "yes" : "no"))")
         print("Bundled driver source:            \(bundled)")
     case "install":
         do {

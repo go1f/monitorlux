@@ -74,6 +74,7 @@ public final class AudioProxyBridge: @unchecked Sendable {
     public static let driverInstallPath = "/Library/Audio/Plug-Ins/HAL/MonitorLuxAudio.driver"
     public static let virtualDeviceUID  = "io.github.go1f.monitorlux.audio.device"
     public static let customNameSelector: AudioObjectPropertySelector = 0x4D4C584E // 'MLXN'
+    public static let customPullSelector: AudioObjectPropertySelector = 0x4D4C5850 // 'MLXP'
 
     public var enabled: Bool = true
     public var preferredMode: VirtualAudioVolumeMode = .hardwareDDC
@@ -124,6 +125,17 @@ public final class AudioProxyBridge: @unchecked Sendable {
         proxyDeviceID() != nil
     }
 
+    /// 检查当前加载的驱动是否支持免麦克风权限的 'MLXP' 音频拉取协议（v2.1.1+）
+    public static func isDriverUpToDate() -> Bool {
+        guard let proxyID = proxyDeviceID() else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: customPullSelector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return AudioObjectHasProperty(proxyID, &addr)
+    }
+
     public static func bundledDriverURL() -> URL? {
         let fm = FileManager.default
         var candidates: [URL] = []
@@ -149,7 +161,7 @@ public final class AudioProxyBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let installed = Self.isDriverInstalled()
-        let loaded = Self.proxyDeviceID() != nil
+        let loaded = Self.isDriverUpToDate()
         return VirtualAudioStatus(
             driverInstalled: installed,
             driverLoaded: loaded,
@@ -171,7 +183,15 @@ public final class AudioProxyBridge: @unchecked Sendable {
     }
 
     private func reconcileSync(displays: [DisplayInfo], ddcPool: DDCChannelPool) {
-        guard let proxyID = Self.proxyDeviceID() else {
+        guard let proxyID = Self.proxyDeviceID(), Self.isDriverUpToDate() else {
+            // 若旧版驱动残留且系统正指向它，自动还原物理外接屏避免静音
+            if let oldProxyID = Self.proxyDeviceID(),
+               AudioOutputDetector.currentDefaultOutput()?.deviceID == oldProxyID {
+                let externals = displays.filter { !$0.isBuiltIn }
+                if let (phys, _) = findPhysicalExternalAudioDevice(among: externals) {
+                    AudioOutputDetector.setDefaultOutputDevice(phys.deviceID, includeSystemOutput: true)
+                }
+            }
             stopBridgingLockedIfNeeded(restoreDefault: false)
             emitStatus()
             return
