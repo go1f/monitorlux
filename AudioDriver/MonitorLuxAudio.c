@@ -1200,6 +1200,7 @@ static OSStatus MonitorLux_StartIO(AudioServerPlugInDriverRef inDriver, AudioObj
     if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device) {
         return kAudioHardwareBadObjectError;
     }
+    AudioServerPlugInHostRef notifyHost = NULL;
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientCount == 0) {
         memset(gRingBuffer, 0, sizeof(gRingBuffer));
@@ -1207,9 +1208,18 @@ static OSStatus MonitorLux_StartIO(AudioServerPlugInDriverRef inDriver, AudioObj
         atomic_store_explicit(&gReadFrames, 0ULL, memory_order_release);
         atomic_store_explicit(&gAnchorHostTime, mach_absolute_time(), memory_order_release);
         atomic_store_explicit(&gIOIsRunning, 1U, memory_order_release);
+        notifyHost = gPlugIn_Host;
     }
     gIOClientCount += 1;
     pthread_mutex_unlock(&gStateMutex);
+    if (notifyHost != NULL) {
+        AudioObjectPropertyAddress changed = {
+            kAudioDevicePropertyDeviceIsRunning,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        notifyHost->PropertiesChanged(notifyHost, kObjectID_Device, 1, &changed);
+    }
     return kAudioHardwareNoError;
 }
 
@@ -1218,6 +1228,7 @@ static OSStatus MonitorLux_StopIO(AudioServerPlugInDriverRef inDriver, AudioObje
     if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device) {
         return kAudioHardwareBadObjectError;
     }
+    AudioServerPlugInHostRef notifyHost = NULL;
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientCount > 0) {
         gIOClientCount -= 1;
@@ -1226,9 +1237,18 @@ static OSStatus MonitorLux_StopIO(AudioServerPlugInDriverRef inDriver, AudioObje
             atomic_store_explicit(&gWriteFrames, 0ULL, memory_order_release);
             atomic_store_explicit(&gReadFrames, 0ULL, memory_order_release);
             memset(gRingBuffer, 0, sizeof(gRingBuffer));
+            notifyHost = gPlugIn_Host;
         }
     }
     pthread_mutex_unlock(&gStateMutex);
+    if (notifyHost != NULL) {
+        AudioObjectPropertyAddress changed = {
+            kAudioDevicePropertyDeviceIsRunning,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        notifyHost->PropertiesChanged(notifyHost, kObjectID_Device, 1, &changed);
+    }
     return kAudioHardwareNoError;
 }
 

@@ -1,53 +1,61 @@
 /*
- * MLXAudioBridge.c — Zero-Permission Output-Only AUHAL Audio Bridge
+ * MLXAudioBridge.c — Zero-Permission Bit-Perfect Output-Only AUHAL Audio Bridge
  *
- * Pulls Float32 stereo frames from MonitorLuxAudio.driver's custom CFPropertyList ('MLXP')
- * on a lightweight background thread (0 Microphone TCC, 0 Accessibility TCC, 0 orange mic dot)
- * and renders to the physical external monitor via an Output-only AUHAL with adaptive
- * fractional-rate PLL drift lock (~16ms latency) and click-free gain/mute ramping.
+ * Features:
+ * - Pulls Float32 stereo frames from MonitorLuxAudio.driver's custom CFPropertyList ('MLXP')
+ *   with 0 Microphone TCC, 0 Accessibility TCC, and 0 orange mic dot.
+ * - Deadband-locked 1:1 integer bit-perfect passthrough inside ±8ms around a 32ms target
+ *   fill (1536 frames @ 48 kHz) with ultra-slow ~2s fill smoothing to eliminate batch jitter.
+ * - 4-point Catmull-Rom cubic Hermite interpolation when compensating real clock drift
+ *   (<= ±0.1%) outside the deadband, avoiding linear-interpolation high-frequency rolloff.
+ * - Click-free fade-in / fade-out envelopes on prime, underrun, gain ramp, and idle stop.
+ * - Event-driven sleep via kAudioDevicePropertyDeviceIsRunningSomewhere ('gone') plus
+ *   3-second silence auto-pause and 10ms active pull cadence for near-zero idle CPU.
  *
  * SPDX-License-Identifier: MIT
  */
 
 #include "MLXAudioBridge.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-#define kBridgeChannels        2U
-#define kBridgeBytesPerFrame   (kBridgeChannels * (UInt32)sizeof(float))
-#define kBridgeRingFrames      16384U
-#define kBridgeRingMask        (kBridgeRingFrames - 1U)
-#define kBridgeMaxFramesSlice  4096U
-#define kBridgeTargetFill      768.0   // ~16ms at 48 kHz
-#define kPullPropertySelector  0x4D4C5850U // 'MLXP'
+#define kBridgeChannels          MLX_BRIDGE_CHANNELS
+#define kBridgeBytesPerFrame     (kBridgeChannels * (UInt32)sizeof(float))
+#define kBridgeRingFrames        MLX_BRIDGE_RING_FRAMES
+#define kBridgeRingMask          MLX_BRIDGE_RING_MASK
+#define kBridgeMaxFramesSlice    4096U
+#define kPullPropertySelector    0x4D4C5850U // 'MLXP'
+#define kFadeInSamples           128U
+#define kFadeOutSamples          64U
+#define kActivePullIntervalUs    10000U      // 10ms (~95 IPC/s aligned with 512-frame DP blocks)
+#define kSilentPullIntervalUs    25000U      // 25ms when client open but sending pure silence
+#define kMaxPulledBatchFrames    2048U       // matches driver kMaxPullFrames
+#define kTailGraceSeconds        1.5
+#define kSilencePauseSeconds     3.0
+#define kSilenceThreshold        1e-7f
 
 struct MLXAudioBridge {
     AudioUnit       playbackUnit;
     AudioDeviceID   proxyDeviceID;
     pthread_t       pullThread;
     bool            pullThreadStarted;
-    _Atomic bool    stopRequested;
+    bool            listenerInstalled;
     bool            running;
 
-    // SPSC lock-free stereo interleaved Float32 ring buffer
-    // Producer: pullThreadMain, Consumer: playbackRenderCallback
-    float           ring[kBridgeRingFrames * kBridgeChannels];
-    _Atomic uint64_t writeIndex;
-    _Atomic uint64_t readIndex;
-    _Atomic uint64_t pulledFramesTotal;
+    pthread_mutex_t wakeMutex;
+    pthread_cond_t  wakeCond;
+    _Atomic bool    stopRequested;
+    _Atomic bool    proxyRunning;
+    _Atomic bool    playbackActive;
+    _Atomic uint64_t pullIPCCount;
 
-    // Consumer-owned playback state (only touched by renderCallback when running)
-    double          readPos;
-    double          smoothedFill;
-    float           currentGain;
-    bool            primed;
-
-    // Lock-free atomic target gain (Float32 bit-cast)
-    _Atomic uint32_t targetGainBits;
+    MLXBridgeDSPState dsp;
 };
 
 static inline uint32_t f32ToBits(float f) {
@@ -66,6 +74,21 @@ static inline double clampd(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static inline double monotonicSeconds(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
+}
+
+static inline float catmullRom(float p0, float p1, float p2, float p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5f * ((2.0f * p1)
+        + (-p0 + p2) * t
+        + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2
+        + (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+}
+
 static AudioStreamBasicDescription makeCanonicalStereoFormat(Float64 sampleRate) {
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));
@@ -80,30 +103,397 @@ static AudioStreamBasicDescription makeCanonicalStereoFormat(Float64 sampleRate)
     return asbd;
 }
 
-static void pushStereoFrames(MLXAudioBridge* b, const float* samples, uint32_t frameCount) {
-    if (frameCount == 0 || samples == NULL) return;
+// MARK: - Pure-C Shared DSP Kernel
 
-    uint64_t w = atomic_load_explicit(&b->writeIndex, memory_order_relaxed);
-    uint64_t r = atomic_load_explicit(&b->readIndex, memory_order_acquire);
-    uint64_t used = (w >= r) ? (w - r) : 0;
+void mlx_bridge_dsp_init(MLXBridgeDSPState* state, Float64 sampleRate) {
+    if (state == NULL) return;
+    double sr = (sampleRate > 0.0) ? sampleRate : 48000.0;
+    double target = clampd(round(sr * 0.032), 1024.0, 4096.0);
+    double deadband = target * 0.25;
+    if (deadband < 384.0) deadband = 384.0;
 
-    if (used + frameCount >= (kBridgeRingFrames - 256U)) {
-        return;
+    memset(state->ring, 0, sizeof(state->ring));
+    atomic_store_explicit(&state->writeIndex, 0ULL, memory_order_release);
+    atomic_store_explicit(&state->readIndex, 0ULL, memory_order_release);
+    atomic_store_explicit(&state->pulledFramesTotal, 0ULL, memory_order_release);
+    atomic_store_explicit(&state->underrunCount, 0ULL, memory_order_release);
+    atomic_store_explicit(&state->targetGainBits, f32ToBits(1.0f), memory_order_release);
+    atomic_store_explicit(&state->fadeOutRequested, false, memory_order_release);
+    atomic_store_explicit(&state->fadeOutDone, false, memory_order_release);
+
+    state->sampleRate = sr;
+    state->targetFill = target;
+    state->deadband = deadband;
+    state->maxFill = target * 3.5;
+    state->readPos = 0.0;
+    state->smoothedFill = target;
+    state->lastRate = 1.0;
+    state->currentGain = 1.0f;
+    state->lastOutL = 0.0f;
+    state->lastOutR = 0.0f;
+    state->fadeInRemaining = kFadeInSamples;
+    state->bitPerfectBlocks = 0;
+    state->interpolatedBlocks = 0;
+    state->primed = false;
+    state->forceReadOffsetForTest = false;
+}
+
+void mlx_bridge_dsp_reset_buffers(MLXBridgeDSPState* state) {
+    if (state == NULL) return;
+    memset(state->ring, 0, sizeof(state->ring));
+    atomic_store_explicit(&state->writeIndex, 0ULL, memory_order_release);
+    atomic_store_explicit(&state->readIndex, 0ULL, memory_order_release);
+    atomic_store_explicit(&state->fadeOutRequested, false, memory_order_release);
+    atomic_store_explicit(&state->fadeOutDone, false, memory_order_release);
+    state->readPos = 0.0;
+    state->smoothedFill = state->targetFill;
+    state->lastRate = 1.0;
+    state->lastOutL = 0.0f;
+    state->lastOutR = 0.0f;
+    state->fadeInRemaining = kFadeInSamples;
+    state->primed = false;
+}
+
+uint32_t mlx_bridge_dsp_push(MLXBridgeDSPState* state, const float* samples, uint32_t frameCount) {
+    if (state == NULL || frameCount == 0 || samples == NULL) return 0;
+
+    uint64_t w = atomic_load_explicit(&state->writeIndex, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&state->readIndex, memory_order_acquire);
+    uint64_t used = (w >= r) ? (w - r) : 0ULL;
+
+    if (used + frameCount >= (kBridgeRingFrames - 512U)) {
+        return 0;
     }
 
     uint32_t offset = (uint32_t)(w & kBridgeRingMask);
     uint32_t firstPart = kBridgeRingFrames - offset;
 
     if (firstPart >= frameCount) {
-        memcpy(&b->ring[offset * kBridgeChannels], samples, (size_t)frameCount * kBridgeBytesPerFrame);
+        memcpy(&state->ring[offset * kBridgeChannels], samples, (size_t)frameCount * kBridgeBytesPerFrame);
     } else {
         uint32_t secondPart = frameCount - firstPart;
-        memcpy(&b->ring[offset * kBridgeChannels], samples, (size_t)firstPart * kBridgeBytesPerFrame);
-        memcpy(&b->ring[0], &samples[firstPart * kBridgeChannels], (size_t)secondPart * kBridgeBytesPerFrame);
+        memcpy(&state->ring[offset * kBridgeChannels], samples, (size_t)firstPart * kBridgeBytesPerFrame);
+        memcpy(&state->ring[0], &samples[firstPart * kBridgeChannels], (size_t)secondPart * kBridgeBytesPerFrame);
     }
 
-    atomic_store_explicit(&b->writeIndex, w + (uint64_t)frameCount, memory_order_release);
-    atomic_fetch_add_explicit(&b->pulledFramesTotal, (uint64_t)frameCount, memory_order_relaxed);
+    atomic_store_explicit(&state->writeIndex, w + (uint64_t)frameCount, memory_order_release);
+    atomic_fetch_add_explicit(&state->pulledFramesTotal, (uint64_t)frameCount, memory_order_relaxed);
+    return frameCount;
+}
+
+static void renderFadeOutSilence(MLXBridgeDSPState* state, float* out, uint32_t frameCount) {
+    uint32_t ramp = (frameCount < kFadeOutSamples) ? frameCount : kFadeOutSamples;
+    float startL = state->lastOutL;
+    float startR = state->lastOutR;
+
+    if (fabsf(startL) > 1e-6f || fabsf(startR) > 1e-6f) {
+        for (uint32_t i = 0; i < ramp; ++i) {
+            float g = 1.0f - ((float)(i + 1U) / (float)ramp);
+            out[i * kBridgeChannels]     = startL * g;
+            out[i * kBridgeChannels + 1] = startR * g;
+        }
+        if (frameCount > ramp) {
+            memset(&out[ramp * kBridgeChannels], 0, (size_t)(frameCount - ramp) * kBridgeBytesPerFrame);
+        }
+    } else {
+        memset(out, 0, (size_t)frameCount * kBridgeBytesPerFrame);
+    }
+
+    state->lastOutL = 0.0f;
+    state->lastOutR = 0.0f;
+}
+
+void mlx_bridge_dsp_render(
+    MLXBridgeDSPState* state,
+    float* out,
+    uint32_t frameCount,
+    bool allowImmediatePrime
+) {
+    if (state == NULL || out == NULL || frameCount == 0) return;
+
+    uint64_t w = atomic_load_explicit(&state->writeIndex, memory_order_acquire);
+    float targetGain = bitsToF32(atomic_load_explicit(&state->targetGainBits, memory_order_acquire));
+
+    if (atomic_load_explicit(&state->fadeOutRequested, memory_order_acquire)) {
+        renderFadeOutSilence(state, out, frameCount);
+        state->currentGain = targetGain;
+        state->primed = false;
+        atomic_store_explicit(&state->fadeOutDone, true, memory_order_release);
+        return;
+    }
+
+    if (!state->primed) {
+        double avail = (double)w - state->readPos;
+        double primeThreshold = allowImmediatePrime ? (double)frameCount : state->targetFill;
+        if (avail < primeThreshold) {
+            memset(out, 0, (size_t)frameCount * kBridgeBytesPerFrame);
+            state->currentGain = targetGain;
+            state->lastOutL = 0.0f;
+            state->lastOutR = 0.0f;
+            return;
+        }
+        double targetStart = (avail > state->targetFill) ? ((double)w - state->targetFill) : state->readPos;
+        state->readPos = floor(targetStart);
+        state->smoothedFill = (double)w - state->readPos;
+        state->lastRate = 1.0;
+        state->fadeInRemaining = kFadeInSamples;
+        state->primed = true;
+    }
+
+    double available = (double)w - state->readPos;
+
+    // Severe overrun (e.g. wake from sleep or stalled playback unit): smoothly snap back to target fill.
+    if (available > state->maxFill) {
+        uint64_t newPos = (w > (uint64_t)state->targetFill) ? (w - (uint64_t)state->targetFill) : 0ULL;
+        state->readPos = (double)newPos;
+        state->smoothedFill = (double)(w - newPos);
+        state->fadeInRemaining = kFadeInSamples;
+        available = state->smoothedFill;
+    }
+
+    // Underrun guard: fade out smoothly from last output sample instead of hard-zeroing (click-free).
+    double needed = (double)frameCount * 1.002 + 4.0;
+    if (available < needed) {
+        atomic_fetch_add_explicit(&state->underrunCount, 1ULL, memory_order_relaxed);
+        renderFadeOutSilence(state, out, frameCount);
+        state->readPos = (double)w;
+        state->primed = false;
+        state->fadeInRemaining = kFadeInSamples;
+        atomic_store_explicit(&state->readIndex, w, memory_order_release);
+        return;
+    }
+
+    // Ultra-slow (~2s) smoothed fill estimate ignores 10ms batch-pull sawtooth jitter.
+    state->smoothedFill = state->smoothedFill * 0.995 + available * 0.005;
+    double fillError = state->smoothedFill - state->targetFill;
+    double pos = state->readPos;
+    double intPos = floor(pos);
+    double frac = pos - intPos;
+    double rate = 1.0;
+
+    if (fabs(fillError) <= state->deadband) {
+        if (state->forceReadOffsetForTest) {
+            rate = 1.0;
+        } else if (frac > 1e-6) {
+            // Gently walk back to an exact integer frame boundary so we lock bit-perfect 1:1.
+            double distToZero = frac;
+            double distToOne = 1.0 - frac;
+            if (distToZero <= 0.0002 || distToOne <= 0.0002) {
+                pos = round(pos);
+                intPos = pos;
+                frac = 0.0;
+                rate = 1.0;
+            } else if (distToZero <= distToOne) {
+                rate = 1.0 - 0.0002;
+            } else {
+                rate = 1.0 + 0.0002;
+            }
+        } else {
+            pos = intPos;
+            frac = 0.0;
+            rate = 1.0;
+        }
+    } else {
+        double excess = (fillError > 0.0) ? (fillError - state->deadband) : (fillError + state->deadband);
+        rate = 1.0 + clampd(excess * 0.0000025, -0.0010, 0.0010);
+    }
+
+    state->lastRate = rate;
+    float gain = state->currentGain;
+    const float slew = 0.005f;
+    uint32_t fadeRem = state->fadeInRemaining;
+    const bool isIntegerLocked = (rate == 1.0 && frac == 0.0);
+
+    if (isIntegerLocked) {
+        state->bitPerfectBlocks += 1U;
+        uint64_t idx = (uint64_t)intPos;
+        if (fadeRem == 0 && gain == targetGain && targetGain == 1.0f) {
+            // Exact bit-for-bit unity passthrough (zero arithmetic, zero interpolation).
+            uint32_t offset = (uint32_t)(idx & kBridgeRingMask);
+            uint32_t firstPart = kBridgeRingFrames - offset;
+            if (firstPart >= frameCount) {
+                memcpy(out, &state->ring[offset * kBridgeChannels], (size_t)frameCount * kBridgeBytesPerFrame);
+            } else {
+                uint32_t secondPart = frameCount - firstPart;
+                memcpy(out, &state->ring[offset * kBridgeChannels], (size_t)firstPart * kBridgeBytesPerFrame);
+                memcpy(&out[firstPart * kBridgeChannels], &state->ring[0], (size_t)secondPart * kBridgeBytesPerFrame);
+            }
+            pos += (double)frameCount;
+            state->lastOutL = out[(frameCount - 1U) * kBridgeChannels];
+            state->lastOutR = out[(frameCount - 1U) * kBridgeChannels + 1U];
+        } else {
+            float lastL = state->lastOutL;
+            float lastR = state->lastOutR;
+            for (uint32_t i = 0; i < frameCount; ++i) {
+                uint32_t slot = (uint32_t)((idx + (uint64_t)i) & kBridgeRingMask) * kBridgeChannels;
+                float l = state->ring[slot];
+                float r = state->ring[slot + 1U];
+
+                float diff = targetGain - gain;
+                if (fabsf(diff) < 1e-6f) {
+                    gain = targetGain;
+                } else {
+                    gain += diff * slew;
+                }
+
+                float env = 1.0f;
+                if (fadeRem > 0) {
+                    env = (float)(kFadeInSamples - fadeRem + 1U) / (float)kFadeInSamples;
+                    fadeRem -= 1U;
+                }
+
+                float totalG = gain * env;
+                lastL = l * totalG;
+                lastR = r * totalG;
+                out[i * kBridgeChannels]     = lastL;
+                out[i * kBridgeChannels + 1U] = lastR;
+            }
+            pos += (double)frameCount;
+            state->lastOutL = lastL;
+            state->lastOutR = lastR;
+        }
+    } else {
+        // 4-point Catmull-Rom cubic Hermite interpolation preserves HF clarity on clock drift.
+        state->interpolatedBlocks += 1U;
+        float lastL = state->lastOutL;
+        float lastR = state->lastOutR;
+        for (uint32_t i = 0; i < frameCount; ++i) {
+            uint64_t idx0 = (uint64_t)pos;
+            uint64_t im1 = (idx0 >= 1ULL) ? (idx0 - 1ULL) : 0ULL;
+            uint64_t ip1 = idx0 + 1ULL;
+            uint64_t ip2 = idx0 + 2ULL;
+            float t = (float)(pos - (double)idx0);
+
+            uint32_t s0 = (uint32_t)(im1  & kBridgeRingMask) * kBridgeChannels;
+            uint32_t s1 = (uint32_t)(idx0 & kBridgeRingMask) * kBridgeChannels;
+            uint32_t s2 = (uint32_t)(ip1  & kBridgeRingMask) * kBridgeChannels;
+            uint32_t s3 = (uint32_t)(ip2  & kBridgeRingMask) * kBridgeChannels;
+
+            float l = catmullRom(state->ring[s0], state->ring[s1], state->ring[s2], state->ring[s3], t);
+            float r = catmullRom(state->ring[s0 + 1U], state->ring[s1 + 1U], state->ring[s2 + 1U], state->ring[s3 + 1U], t);
+
+            float diff = targetGain - gain;
+            if (fabsf(diff) < 1e-6f) {
+                gain = targetGain;
+            } else {
+                gain += diff * slew;
+            }
+
+            float env = 1.0f;
+            if (fadeRem > 0) {
+                env = (float)(kFadeInSamples - fadeRem + 1U) / (float)kFadeInSamples;
+                fadeRem -= 1U;
+            }
+
+            float totalG = gain * env;
+            lastL = l * totalG;
+            lastR = r * totalG;
+            out[i * kBridgeChannels]     = lastL;
+            out[i * kBridgeChannels + 1U] = lastR;
+            pos += rate;
+        }
+        state->lastOutL = lastL;
+        state->lastOutR = lastR;
+    }
+
+    state->readPos = pos;
+    state->currentGain = gain;
+    state->fadeInRemaining = fadeRem;
+    atomic_store_explicit(&state->readIndex, (uint64_t)pos, memory_order_release);
+}
+
+uint64_t mlx_bridge_dsp_underrun_count(const MLXBridgeDSPState* state) {
+    if (state == NULL) return 0;
+    return atomic_load_explicit(&state->underrunCount, memory_order_acquire);
+}
+
+// MARK: - CoreAudio Helpers & Pull Thread (Single Owner of AUHAL Start/Stop)
+
+static bool queryProxyIsRunningSomewhere(AudioDeviceID proxyDeviceID) {
+    UInt32 isRunning = 0;
+    UInt32 size = (UInt32)sizeof(isRunning);
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(proxyDeviceID, &addr, 0, NULL, &size, &isRunning) == noErr) {
+        return isRunning != 0;
+    }
+    return false;
+}
+
+static OSStatus proxyRunningListener(
+    AudioObjectID inObjectID,
+    UInt32 inNumberAddresses,
+    const AudioObjectPropertyAddress* inAddresses,
+    void* inClientData
+) {
+    (void)inNumberAddresses; (void)inAddresses;
+    MLXAudioBridge* b = (MLXAudioBridge*)inClientData;
+    if (b == NULL) return noErr;
+    bool runningNow = queryProxyIsRunningSomewhere(inObjectID);
+    atomic_store_explicit(&b->proxyRunning, runningNow, memory_order_release);
+    if (runningNow) {
+        pthread_mutex_lock(&b->wakeMutex);
+        pthread_cond_signal(&b->wakeCond);
+        pthread_mutex_unlock(&b->wakeMutex);
+    }
+    return noErr;
+}
+
+static bool hasNonSilentSample(const float* samples, uint32_t frameCount) {
+    uint32_t total = frameCount * kBridgeChannels;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (fabsf(samples[i]) > kSilenceThreshold) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void startPlaybackIfNeeded(MLXAudioBridge* b) {
+    if (atomic_load_explicit(&b->playbackActive, memory_order_relaxed)) return;
+    atomic_store_explicit(&b->dsp.fadeOutRequested, false, memory_order_release);
+    atomic_store_explicit(&b->dsp.fadeOutDone, false, memory_order_release);
+    if (b->playbackUnit != NULL && AudioOutputUnitStart(b->playbackUnit) == noErr) {
+        atomic_store_explicit(&b->playbackActive, true, memory_order_release);
+    }
+}
+
+static void stopPlaybackSmoothly(MLXAudioBridge* b) {
+    if (!atomic_load_explicit(&b->playbackActive, memory_order_relaxed)) return;
+    atomic_store_explicit(&b->dsp.fadeOutRequested, true, memory_order_release);
+    // Allow one ~10.7ms render callback (+ margin) to fade out cleanly to zero.
+    for (int i = 0; i < 6; ++i) {
+        if (atomic_load_explicit(&b->dsp.fadeOutDone, memory_order_acquire)) break;
+        usleep(5000);
+    }
+    if (b->playbackUnit != NULL) {
+        AudioOutputUnitStop(b->playbackUnit);
+    }
+    atomic_store_explicit(&b->playbackActive, false, memory_order_release);
+    mlx_bridge_dsp_reset_buffers(&b->dsp);
+}
+
+static void waitForWakeOrTimeout(MLXAudioBridge* b, uint32_t timeoutMs) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct timespec ts;
+    ts.tv_sec = tv.tv_sec + (time_t)(timeoutMs / 1000U);
+    long addNsec = (long)tv.tv_usec * 1000L + (long)(timeoutMs % 1000U) * 1000000L;
+    if (addNsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        addNsec -= 1000000000L;
+    }
+    ts.tv_nsec = addNsec;
+
+    pthread_mutex_lock(&b->wakeMutex);
+    if (!atomic_load_explicit(&b->stopRequested, memory_order_acquire) &&
+        !atomic_load_explicit(&b->proxyRunning, memory_order_acquire)) {
+        pthread_cond_timedwait(&b->wakeCond, &b->wakeMutex, &ts);
+    }
+    pthread_mutex_unlock(&b->wakeMutex);
 }
 
 static void* pullThreadMain(void* arg) {
@@ -117,14 +507,42 @@ static void* pullThreadMain(void* arg) {
         kAudioObjectPropertyElementMain
     };
 
-    uint32_t idleStreaks = 0;
+    double lastActiveClientAt = 0.0;
+    double lastNonSilentAt = 0.0;
 
     while (!atomic_load_explicit(&b->stopRequested, memory_order_acquire)) {
+        bool clientRunning = atomic_load_explicit(&b->proxyRunning, memory_order_acquire);
+        double now = monotonicSeconds();
+
+        if (!clientRunning) {
+            // Poll fallback in case CoreAudio missed a 'gone' notification.
+            clientRunning = queryProxyIsRunningSomewhere(b->proxyDeviceID);
+            if (clientRunning) {
+                atomic_store_explicit(&b->proxyRunning, true, memory_order_release);
+            }
+        }
+
+        if (clientRunning) {
+            lastActiveClientAt = now;
+        }
+
+        bool inTailGrace = (!clientRunning) && atomic_load_explicit(&b->playbackActive, memory_order_relaxed)
+            && ((now - lastActiveClientAt) < kTailGraceSeconds);
+
+        // Idle sleep: no audio client and tail grace expired -> stop physical AUHAL and block on condvar.
+        if (!clientRunning && !inTailGrace) {
+            stopPlaybackSmoothly(b);
+            waitForWakeOrTimeout(b, 2000U);
+            continue;
+        }
+
         CFPropertyListRef plist = NULL;
         UInt32 dataSize = (UInt32)sizeof(CFPropertyListRef);
+        atomic_fetch_add_explicit(&b->pullIPCCount, 1ULL, memory_order_relaxed);
         OSStatus err = AudioObjectGetPropertyData(b->proxyDeviceID, &pullAddr, 0, NULL, &dataSize, &plist);
 
         uint32_t pulled = 0;
+        bool nonSilent = false;
         if (err == noErr && plist != NULL) {
             if (CFGetTypeID(plist) == CFDataGetTypeID()) {
                 CFDataRef data = (CFDataRef)plist;
@@ -132,26 +550,43 @@ static void* pullThreadMain(void* arg) {
                 if (byteLen >= (CFIndex)kBridgeBytesPerFrame) {
                     pulled = (uint32_t)(byteLen / (CFIndex)kBridgeBytesPerFrame);
                     const float* ptr = (const float*)CFDataGetBytePtr(data);
-                    pushStereoFrames(b, ptr, pulled);
+                    nonSilent = hasNonSilentSample(ptr, pulled);
+                    if (nonSilent) {
+                        lastNonSilentAt = now;
+                        if (!atomic_load_explicit(&b->playbackActive, memory_order_relaxed)) {
+                            startPlaybackIfNeeded(b);
+                        }
+                        mlx_bridge_dsp_push(&b->dsp, ptr, pulled);
+                    } else if (atomic_load_explicit(&b->playbackActive, memory_order_relaxed)) {
+                        mlx_bridge_dsp_push(&b->dsp, ptr, pulled);
+                    }
                 }
             }
             CFRelease(plist);
         }
 
-        if (pulled > 0) {
-            idleStreaks = 0;
-            // Tight ~3.5ms cadence while streaming keeps buffer locked near 16ms
-            usleep(3500);
+        bool playing = atomic_load_explicit(&b->playbackActive, memory_order_relaxed);
+        if (playing && !nonSilent && lastNonSilentAt > 0.0 && (now - lastNonSilentAt) >= kSilencePauseSeconds) {
+            stopPlaybackSmoothly(b);
+            playing = false;
+        } else if (playing && !nonSilent && lastNonSilentAt == 0.0) {
+            lastNonSilentAt = now;
+        }
+
+        if (pulled >= kMaxPulledBatchFrames) {
+            // Drain backlog immediately without sleeping.
+            continue;
+        }
+
+        if (playing || inTailGrace) {
+            usleep(kActivePullIntervalUs);
         } else {
-            if (idleStreaks < 40) {
-                idleStreaks += 1;
-                usleep(4500);
-            } else {
-                // Idle backoff (~18ms) when no audio is playing -> negligible CPU
-                usleep(18000);
-            }
+            // Client is open (e.g. paused video tab) but outputting pure silence -> low-rate probe.
+            usleep(kSilentPullIntervalUs);
         }
     }
+
+    stopPlaybackSmoothly(b);
     return NULL;
 }
 
@@ -170,73 +605,8 @@ static OSStatus playbackRenderCallback(
     }
 
     float* out = (float*)ioData->mBuffers[0].mData;
-    size_t totalBytes = (size_t)inNumberFrames * kBridgeBytesPerFrame;
-    uint64_t w = atomic_load_explicit(&b->writeIndex, memory_order_acquire);
-    float targetGain = bitsToF32(atomic_load_explicit(&b->targetGainBits, memory_order_acquire));
-
-    if (!b->primed) {
-        double avail = (double)w - b->readPos;
-        if (avail < kBridgeTargetFill) {
-            memset(out, 0, totalBytes);
-            b->currentGain = targetGain;
-            return noErr;
-        }
-        b->readPos = (double)w - kBridgeTargetFill;
-        b->smoothedFill = kBridgeTargetFill;
-        b->primed = true;
-    }
-
-    double available = (double)w - b->readPos;
-
-    // Severe overrun (e.g. wake from sleep): snap cleanly back to target fill
-    if (available > 4096.0) {
-        b->readPos = (double)w - kBridgeTargetFill;
-        b->smoothedFill = kBridgeTargetFill;
-        available = kBridgeTargetFill;
-    }
-
-    // Underrun guard: output clean silence and wait to re-prime
-    if (available < (double)inNumberFrames + 4.0) {
-        memset(out, 0, totalBytes);
-        b->readPos = (double)w;
-        b->primed = false;
-        atomic_store_explicit(&b->readIndex, w, memory_order_release);
-        return noErr;
-    }
-
-    // Gentle adaptive fractional-rate PLL lock (+/- 0.25% max, inaudible, eliminates clock drift permanently)
-    b->smoothedFill = b->smoothedFill * 0.96 + available * 0.04;
-    double fillError = b->smoothedFill - kBridgeTargetFill;
-    double rate = 1.0 + clampd(fillError * 0.000005, -0.0025, 0.0025);
-
-    double pos = b->readPos;
-    float gain = b->currentGain;
-    const float slew = 0.005f;
-
-    for (UInt32 i = 0; i < inNumberFrames; ++i) {
-        uint64_t idx0 = (uint64_t)pos;
-        uint64_t idx1 = idx0 + 1ULL;
-        float frac = (float)(pos - (double)idx0);
-
-        uint32_t slot0 = (uint32_t)(idx0 & kBridgeRingMask) * kBridgeChannels;
-        uint32_t slot1 = (uint32_t)(idx1 & kBridgeRingMask) * kBridgeChannels;
-
-        float l = b->ring[slot0]     + (b->ring[slot1]     - b->ring[slot0])     * frac;
-        float r = b->ring[slot0 + 1] + (b->ring[slot1 + 1] - b->ring[slot0 + 1]) * frac;
-
-        gain += (targetGain - gain) * slew;
-        if (gain < 0.00005f && targetGain == 0.0f) {
-            gain = 0.0f;
-        }
-
-        out[i * kBridgeChannels]     = l * gain;
-        out[i * kBridgeChannels + 1] = r * gain;
-        pos += rate;
-    }
-
-    b->readPos = pos;
-    b->currentGain = gain;
-    atomic_store_explicit(&b->readIndex, (uint64_t)pos, memory_order_release);
+    bool allowImmediate = !atomic_load_explicit(&b->proxyRunning, memory_order_acquire);
+    mlx_bridge_dsp_render(&b->dsp, out, inNumberFrames, allowImmediate);
     return noErr;
 }
 
@@ -257,14 +627,17 @@ static AudioUnit createHALUnit(void) {
 MLXAudioBridge* mlx_audio_bridge_create(void) {
     MLXAudioBridge* b = (MLXAudioBridge*)calloc(1, sizeof(MLXAudioBridge));
     if (b == NULL) return NULL;
-    atomic_store_explicit(&b->targetGainBits, f32ToBits(1.0f), memory_order_release);
-    b->currentGain = 1.0f;
+    pthread_mutex_init(&b->wakeMutex, NULL);
+    pthread_cond_init(&b->wakeCond, NULL);
+    mlx_bridge_dsp_init(&b->dsp, 48000.0);
     return b;
 }
 
 void mlx_audio_bridge_destroy(MLXAudioBridge* bridge) {
     if (bridge == NULL) return;
     mlx_audio_bridge_stop(bridge);
+    pthread_cond_destroy(&bridge->wakeCond);
+    pthread_mutex_destroy(&bridge->wakeMutex);
     free(bridge);
 }
 
@@ -302,31 +675,35 @@ OSStatus mlx_audio_bridge_start(
         return err;
     }
 
-    memset(bridge->ring, 0, sizeof(bridge->ring));
-    atomic_store_explicit(&bridge->writeIndex, 0ULL, memory_order_release);
-    atomic_store_explicit(&bridge->readIndex, 0ULL, memory_order_release);
-    atomic_store_explicit(&bridge->pulledFramesTotal, 0ULL, memory_order_release);
+    mlx_bridge_dsp_init(&bridge->dsp, sr);
     atomic_store_explicit(&bridge->stopRequested, false, memory_order_release);
-    bridge->readPos = 0.0;
-    bridge->smoothedFill = kBridgeTargetFill;
-    bridge->primed = false;
+    atomic_store_explicit(&bridge->playbackActive, false, memory_order_release);
+    atomic_store_explicit(&bridge->pullIPCCount, 0ULL, memory_order_release);
+    atomic_store_explicit(&bridge->proxyRunning, queryProxyIsRunningSomewhere(proxyDeviceID), memory_order_release);
+
     bridge->proxyDeviceID = proxyDeviceID;
     bridge->playbackUnit = play;
 
+    AudioObjectPropertyAddress goneAddr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectAddPropertyListener(proxyDeviceID, &goneAddr, proxyRunningListener, bridge) == noErr) {
+        bridge->listenerInstalled = true;
+    }
+
     if (pthread_create(&bridge->pullThread, NULL, pullThreadMain, bridge) != 0) {
+        if (bridge->listenerInstalled) {
+            AudioObjectRemovePropertyListener(proxyDeviceID, &goneAddr, proxyRunningListener, bridge);
+            bridge->listenerInstalled = false;
+        }
         AudioUnitUninitialize(play);
         AudioComponentInstanceDispose(play);
         bridge->playbackUnit = NULL;
         return kAudioHardwareUnspecifiedError;
     }
     bridge->pullThreadStarted = true;
-
-    err = AudioOutputUnitStart(play);
-    if (err != noErr) {
-        mlx_audio_bridge_stop(bridge);
-        return err;
-    }
-
     bridge->running = true;
     return noErr;
 }
@@ -334,17 +711,33 @@ OSStatus mlx_audio_bridge_start(
 void mlx_audio_bridge_stop(MLXAudioBridge* bridge) {
     if (bridge == NULL) return;
     bridge->running = false;
+
+    if (bridge->listenerInstalled && bridge->proxyDeviceID != kAudioObjectUnknown) {
+        AudioObjectPropertyAddress goneAddr = {
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        AudioObjectRemovePropertyListener(bridge->proxyDeviceID, &goneAddr, proxyRunningListener, bridge);
+        bridge->listenerInstalled = false;
+    }
+
     if (bridge->pullThreadStarted) {
+        pthread_mutex_lock(&bridge->wakeMutex);
         atomic_store_explicit(&bridge->stopRequested, true, memory_order_release);
+        pthread_cond_signal(&bridge->wakeCond);
+        pthread_mutex_unlock(&bridge->wakeMutex);
         pthread_join(bridge->pullThread, NULL);
         bridge->pullThreadStarted = false;
     }
+
     if (bridge->playbackUnit != NULL) {
         AudioOutputUnitStop(bridge->playbackUnit);
         AudioUnitUninitialize(bridge->playbackUnit);
         AudioComponentInstanceDispose(bridge->playbackUnit);
         bridge->playbackUnit = NULL;
     }
+    atomic_store_explicit(&bridge->playbackActive, false, memory_order_release);
 }
 
 bool mlx_audio_bridge_is_running(MLXAudioBridge* bridge) {
@@ -354,10 +747,24 @@ bool mlx_audio_bridge_is_running(MLXAudioBridge* bridge) {
 void mlx_audio_bridge_set_gain(MLXAudioBridge* bridge, float targetGain) {
     if (bridge == NULL) return;
     float clamped = targetGain < 0.0f ? 0.0f : (targetGain > 1.0f ? 1.0f : targetGain);
-    atomic_store_explicit(&bridge->targetGainBits, f32ToBits(clamped), memory_order_release);
+    atomic_store_explicit(&bridge->dsp.targetGainBits, f32ToBits(clamped), memory_order_release);
 }
 
 uint64_t mlx_audio_bridge_pulled_frames(MLXAudioBridge* bridge) {
     if (bridge == NULL) return 0;
-    return atomic_load_explicit(&bridge->pulledFramesTotal, memory_order_acquire);
+    return atomic_load_explicit(&bridge->dsp.pulledFramesTotal, memory_order_acquire);
+}
+
+uint64_t mlx_audio_bridge_underrun_count(MLXAudioBridge* bridge) {
+    if (bridge == NULL) return 0;
+    return atomic_load_explicit(&bridge->dsp.underrunCount, memory_order_acquire);
+}
+
+uint64_t mlx_audio_bridge_pull_ipc_count(MLXAudioBridge* bridge) {
+    if (bridge == NULL) return 0;
+    return atomic_load_explicit(&bridge->pullIPCCount, memory_order_acquire);
+}
+
+bool mlx_audio_bridge_is_playback_active(MLXAudioBridge* bridge) {
+    return bridge != NULL && atomic_load_explicit(&bridge->playbackActive, memory_order_acquire);
 }

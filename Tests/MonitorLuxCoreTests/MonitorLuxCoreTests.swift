@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import MonitorLuxAudioBridgeC
 @testable import MonitorLuxCore
 
 @Suite("MonitorLuxCore 协议、社区 JSON 配置库、并发安全与多屏曲线测试")
@@ -239,5 +240,166 @@ struct MonitorLuxCoreTests {
         // 内置扬声器 / 蓝牙耳机绝不误拦截
         let builtIn = AudioOutputDeviceInfo(deviceID: 71, uid: "BuiltInSpeakerDevice", name: "MacBook Air扬声器", transportType: 0x626C746E, nativeVolumeSettable: true)
         #expect(AudioOutputDetector.matchExternalDisplayID(for: builtIn, among: [ext]) == nil)
+    }
+
+    @Test("DSP 死区内 1:1 整数位精确无损透传（最大误差 == 0.0）")
+    func dspBitPerfectPassthrough() {
+        let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+        defer { dsp.deallocate() }
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+
+        let totalFrames = 4096
+        var input = [Float](repeating: 0, count: totalFrames * 2)
+        for i in 0..<totalFrames {
+            let s = sinf(2.0 * .pi * 1000.0 * Float(i) / 48_000.0)
+            let impulse: Float = (i % 257 == 0) ? 0.5 : 0.0
+            input[i * 2] = max(-1.0, min(1.0, s * 0.6 + impulse))
+            input[i * 2 + 1] = max(-1.0, min(1.0, -s * 0.4 + impulse * 0.5))
+        }
+
+        // 先灌入 1536 帧达到目标水位，然后按 512 帧分块一边供数一边渲染
+        let block = 512
+        var out = [Float](repeating: 0, count: block * 2)
+        var pushed = 0
+        var rendered = 0
+
+        input.withUnsafeBufferPointer { buf in
+            let initPush = 1536
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, UInt32(initPush))
+            pushed = initPush
+
+            // 先消耗 1 个块走完 128 采样淡入包络，后续块应严格 bit-exact
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            rendered += block
+
+            var maxErr: Float = 0.0
+            while rendered + block <= totalFrames - 16 {
+                let toPush = min(block, totalFrames - pushed)
+                if toPush > 0 {
+                    mlx_bridge_dsp_push(dsp, buf.baseAddress! + pushed * 2, UInt32(toPush))
+                    pushed += toPush
+                }
+                mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+                for i in 0..<(block * 2) {
+                    let expected = input[rendered * 2 + i]
+                    let err = fabsf(out[i] - expected)
+                    if err > maxErr { maxErr = err }
+                }
+                rendered += block
+            }
+            #expect(maxErr == 0.0)
+            #expect(mlx_bridge_dsp_underrun_count(dsp) == 0)
+            #expect(dsp.pointee.bitPerfectBlocks > 0)
+            #expect(dsp.pointee.interpolatedBlocks == 0)
+        }
+    }
+
+    @Test("DSP 死区抵御 10ms 批拉锯齿波动，倍速始终锁定 1.0")
+    func dspDeadbandRejectsSawtoothJitter() {
+        let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+        defer { dsp.deallocate() }
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+
+        let block = 512
+        let zeros = [Float](repeating: 0.25, count: 1600 * 2)
+        var out = [Float](repeating: 0, count: block * 2)
+
+        zeros.withUnsafeBufferPointer { buf in
+            // 初始灌入 1536 帧
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, 1536)
+            for cycle in 0..<20 {
+                // 模拟 ±300 帧锯齿水位波动（保持在 ±384 帧死区内）
+                if cycle % 2 == 0 {
+                    mlx_bridge_dsp_push(dsp, buf.baseAddress!, 768)
+                } else {
+                    mlx_bridge_dsp_push(dsp, buf.baseAddress!, 256)
+                }
+                mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+                #expect(dsp.pointee.lastRate == 1.0)
+            }
+        }
+        #expect(dsp.pointee.interpolatedBlocks == 0)
+    }
+
+    @Test("DSP 4 点 Catmull-Rom 三次插值在 12 kHz 高频明显优于 2 点线性插值")
+    func dspCatmullRomPreservesHighFrequencies() {
+        let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+        defer { dsp.deallocate() }
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+
+        let freq: Double = 12_000.0
+        let sr: Double = 48_000.0
+        let totalFrames = 4096
+        var input = [Float](repeating: 0, count: totalFrames * 2)
+        for i in 0..<totalFrames {
+            let v = Float(sin(2.0 * .pi * freq * Double(i) / sr))
+            input[i * 2] = v
+            input[i * 2 + 1] = v
+        }
+
+        let block = 512
+        var out = [Float](repeating: 0, count: block * 2)
+        input.withUnsafeBufferPointer { buf in
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, UInt32(totalFrames))
+            // 跳过淡入
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            // 强制半采样小数偏移并保持 rate == 1.0 验证三次插值精度
+            let baseOffset = 520.5
+            dsp.pointee.readPos = baseOffset
+            dsp.pointee.forceReadOffsetForTest = true
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+
+            var cubicMSE: Double = 0.0
+            var linearMSE: Double = 0.0
+            for i in 0..<block {
+                let exactPos = baseOffset + Double(i)
+                let expected = sin(2.0 * .pi * freq * exactPos / sr)
+                let cubicErr = Double(out[i * 2]) - expected
+                cubicMSE += cubicErr * cubicErr
+
+                let i0 = Int(floor(exactPos))
+                let frac = exactPos - Double(i0)
+                let lin = Double(input[i0 * 2]) * (1.0 - frac) + Double(input[(i0 + 1) * 2]) * frac
+                let linErr = lin - expected
+                linearMSE += linErr * linErr
+            }
+            cubicMSE /= Double(block)
+            linearMSE /= Double(block)
+
+            #expect(dsp.pointee.interpolatedBlocks > 0)
+            #expect(cubicMSE < linearMSE * 0.25)
+        }
+    }
+
+    @Test("DSP 欠载平滑淡出无咔哒跳变且准确统计欠载次数")
+    func dspUnderrunFadeOutNoClick() {
+        let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+        defer { dsp.deallocate() }
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+
+        let block = 512
+        let dc = [Float](repeating: 0.8, count: 1536 * 2)
+        var out = [Float](repeating: 0, count: block * 2)
+
+        dc.withUnsafeBufferPointer { buf in
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, 1536)
+            // 正常播放 2 块（跳过淡入，lastOut 稳定在 0.8）
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            #expect(abs(out[(block - 1) * 2] - 0.8) < 0.01)
+
+            // 停止供数后，剩余帧数 < 512 + 4，应触发平滑欠载淡出
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            #expect(out[0] > 0.7 && out[0] < 0.8)
+            var maxStep: Float = 0.0
+            for i in 1..<block {
+                let step = fabsf(out[i * 2] - out[(i - 1) * 2])
+                if step > maxStep { maxStep = step }
+            }
+            #expect(maxStep < 0.05)
+            #expect(out[(block - 1) * 2] == 0.0)
+            #expect(mlx_bridge_dsp_push(dsp, buf.baseAddress!, 1) == 1)
+            #expect(mlx_bridge_dsp_underrun_count(dsp) == 1)
+        }
     }
 }

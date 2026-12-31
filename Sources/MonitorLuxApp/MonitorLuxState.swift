@@ -206,18 +206,19 @@ public final class MonitorLuxState: ObservableObject {
         startPermissionWatcherIfNeeded()
     }
 
-    /// 监听辅助功能授权变化：用户在系统设置勾选后 1.5s 内自动热启动 CGEventTap，无需重启或重开菜单
+    /// 监听辅助功能授权变化：用户在系统设置勾选后自动热启动 CGEventTap，无需重启或重开菜单
     private func startPermissionWatcherIfNeeded() {
         permissionWatchTimer?.invalidate()
         permissionWatchTimer = nil
-        guard !hotkeys.isListening else { return }
-        permissionWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        guard !hotkeys.isListening, (interceptBrightnessKeys || interceptVolumeKeys) else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.hotkeys.isListening {
                     self.accessibilityGranted = true
                     self.permissionWatchTimer?.invalidate()
                     self.permissionWatchTimer = nil
+                    self.updateBuiltInBrightnessFollower()
                     return
                 }
                 if HotkeyManager.isAccessibilityTrusted(prompt: false) {
@@ -226,10 +227,13 @@ public final class MonitorLuxState: ObservableObject {
                     if started {
                         self.permissionWatchTimer?.invalidate()
                         self.permissionWatchTimer = nil
+                        self.updateBuiltInBrightnessFollower()
                     }
                 }
             }
         }
+        timer.tolerance = 2.0
+        permissionWatchTimer = timer
     }
 
     nonisolated private func handleAudioEnvironmentChanged() {
@@ -597,13 +601,16 @@ public final class MonitorLuxState: ObservableObject {
     private func updateBuiltInBrightnessFollower() {
         builtInFollowerTimer?.invalidate()
         builtInFollowerTimer = nil
-        guard syncDisplays || preventBuiltInBlackout else { return }
+        // 仅在未授予辅助功能权限且开启多屏同步时轮询跟随；避免 preventBuiltInBlackout 空跑高频 XPC
+        guard !hotkeys.isListening && syncDisplays else { return }
 
-        builtInFollowerTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.pollBuiltInBrightnessFallback()
             }
         }
+        timer.tolerance = 0.05
+        builtInFollowerTimer = timer
     }
 
     private func pollBuiltInBrightnessFallback() {

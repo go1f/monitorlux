@@ -50,7 +50,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MonitorLuxCoreTests",
-            dependencies: ["MonitorLuxCore"]
+            dependencies: ["MonitorLuxCore", "MonitorLuxAudioBridgeC"]
         )
     ]
 )
