@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import MonitorLuxCore
 
-let appVersion = "2.1.2"
+let appVersion = "2.1.3"
 let engine = MonitorLuxEngine()
 let rawArgs = Array(CommandLine.arguments.dropFirst())
 
@@ -116,6 +116,7 @@ struct StatusOutputJSON: Encodable {
     let activeExternalAudio: String?
     let virtualAudioDriverInstalled: Bool
     let virtualAudioDriverLoaded: Bool
+    let virtualAudioDriverUpToDate: Bool
     let conflictingController: String?
     let displays: [StatusDisplayJSON]
 }
@@ -214,7 +215,8 @@ func buildStatusOutput() -> StatusOutputJSON {
         version: appVersion,
         activeExternalAudio: extAudio,
         virtualAudioDriverInstalled: AudioProxyBridge.isDriverInstalled(),
-        virtualAudioDriverLoaded: AudioProxyBridge.isDriverLoaded(),
+        virtualAudioDriverLoaded: AudioProxyBridge.hasDriverProtocolSupport(),
+        virtualAudioDriverUpToDate: AudioProxyBridge.isDriverUpToDate(),
         conflictingController: conflict,
         displays: items
     )
@@ -365,11 +367,14 @@ case "audio-driver":
     case "status":
         let installed = AudioProxyBridge.isDriverInstalled()
         let loaded = AudioProxyBridge.isDriverLoaded()
+        let hasProtocol = AudioProxyBridge.hasDriverProtocolSupport()
         let upToDate = AudioProxyBridge.isDriverUpToDate()
+        let installedVer = AudioProxyBridge.installedDriverBundleVersion().map { "build \($0)" } ?? "unknown"
+        let bundledVer = AudioProxyBridge.bundledDriverBundleVersion().map { "build \($0)" } ?? "unknown"
         let bundled = AudioProxyBridge.bundledDriverURL()?.path ?? "not found"
-        print("MonitorLuxAudio.driver installed: \(installed ? "yes" : "no") (\(AudioProxyBridge.driverInstallPath))")
-        print("CoreAudio HAL driver loaded:      \(loaded ? "yes" : "no") (v2.1.1 zero-mic pull: \(upToDate ? "yes" : "no"))")
-        print("Bundled driver source:            \(bundled)")
+        print("MonitorLuxAudio.driver installed: \(installed ? "yes" : "no") (\(installedVer), \(AudioProxyBridge.driverInstallPath))")
+        print("CoreAudio HAL driver loaded:      \(loaded ? "yes" : "no") (MLXP zero-mic pull: \(hasProtocol ? "yes" : "no"), up-to-date: \(upToDate ? "yes" : "no"))")
+        print("Bundled driver version/source:    \(bundledVer) (\(bundled))")
     case "install":
         do {
             try AudioDriverInstaller.installWithAdminPrompt()

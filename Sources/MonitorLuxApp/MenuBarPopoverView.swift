@@ -186,22 +186,35 @@ public struct MenuBarPopoverView: View {
     }
 
     private var audioDriverTipRow: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "speaker.wave.2.circle.fill")
+        let isUpdate = state.virtualAudioStatus.needsDriverUpdate
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: isUpdate ? "arrow.triangle.2.circlepath.circle.fill" : "speaker.wave.2.circle.fill")
                 .font(.system(size: 14))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(isUpdate ? Color.orange : Color.accentColor)
             VStack(alignment: .leading, spacing: 1.5) {
-                Text(L10n.t("Unlock native volume HUD & keys", "解锁系统音量胶囊与 F10–F12"))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(L10n.t("Lightweight audio driver · No Accessibility needed", "轻量音频驱动 · 无需高危系统权限"))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Text(
+                    isUpdate
+                        ? L10n.t("Update native audio driver", "有新版原生音频驱动可更新")
+                        : L10n.t("Unlock native volume HUD & keys", "解锁系统音量胶囊与 F10–F12")
+                )
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                Text(
+                    isUpdate
+                        ? L10n.t("Better fidelity & lower idle power", "进一步优化音质与待机功耗")
+                        : L10n.t("Lightweight audio driver · No Accessibility needed", "轻量音频驱动 · 无需高危系统权限")
+                )
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
             Spacer(minLength: 4)
-            Button(state.isInstallingAudioDriver ? L10n.t("Installing…", "安装中…") : L10n.t("Enable", "启用")) {
+            Button(
+                state.isInstallingAudioDriver
+                    ? (isUpdate ? L10n.t("Updating…", "更新中…") : L10n.t("Installing…", "安装中…"))
+                    : (isUpdate ? L10n.t("Update", "更新") : L10n.t("Enable", "启用"))
+            ) {
                 state.installAudioDriver()
             }
             .buttonStyle(.bordered)

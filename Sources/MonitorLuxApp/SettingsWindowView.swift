@@ -45,7 +45,27 @@ public struct SettingsWindowView: View {
 
             Section {
                 HStack(spacing: 8) {
-                    if state.virtualAudioStatus.driverLoaded {
+                    if state.virtualAudioStatus.driverLoaded && state.virtualAudioStatus.needsDriverUpdate {
+                        Label(
+                            L10n.t("Native audio driver update available", "检测到新版原生音频驱动（建议更新）"),
+                            systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                        )
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        Spacer()
+                        Button(state.isInstallingAudioDriver ? L10n.t("Updating…", "更新中…") : L10n.t("Update", "一键更新")) {
+                            state.installAudioDriver()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(state.isInstallingAudioDriver)
+                        Button(state.isInstallingAudioDriver ? L10n.t("Working…", "处理中…") : L10n.t("Uninstall", "卸载")) {
+                            state.uninstallAudioDriver()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(state.isInstallingAudioDriver)
+                    } else if state.virtualAudioStatus.driverLoaded {
                         Label(
                             state.virtualAudioStatus.isBridging
                                 ? L10n.t("Native audio proxy active (\(state.virtualAudioStatus.targetDeviceName ?? "External"))", "原生虚拟声卡已激活（\(state.virtualAudioStatus.targetDeviceName ?? "外接屏")）")

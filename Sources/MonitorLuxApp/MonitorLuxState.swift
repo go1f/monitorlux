@@ -295,9 +295,10 @@ public final class MonitorLuxState: ObservableObject {
         }
     }
 
-    /// 是否应提示一键安装轻量原生音频驱动（仅在驱动未安装且外接屏正在播音时提示，无任何高危权限警告）
+    /// 是否应提示一键安装或更新轻量原生音频驱动（已安装旧版支持 'MLXP' 时温和提示更新，不中断当前音频）
     public var shouldSuggestAudioDriverInstall: Bool {
-        !virtualAudioStatus.driverLoaded && activeAudioExternalDisplay != nil
+        if virtualAudioStatus.needsDriverUpdate { return true }
+        return !virtualAudioStatus.driverLoaded && activeAudioExternalDisplay != nil
     }
 
     public func installAudioDriver() {

@@ -321,8 +321,8 @@ struct MonitorLuxCoreTests {
         #expect(dsp.pointee.interpolatedBlocks == 0)
     }
 
-    @Test("DSP 4 点 Catmull-Rom 三次插值在 12 kHz 高频明显优于 2 点线性插值")
-    func dspCatmullRomPreservesHighFrequencies() {
+    @Test("DSP 8 抽头 Blackman-Sinc 插值在 12 kHz 高频远优于线性插值且直流单位增益准确")
+    func dspBlackmanSincPreservesHighFrequencies() {
         let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
         defer { dsp.deallocate() }
         mlx_bridge_dsp_init(dsp, 48_000.0)
@@ -343,19 +343,19 @@ struct MonitorLuxCoreTests {
             mlx_bridge_dsp_push(dsp, buf.baseAddress!, UInt32(totalFrames))
             // 跳过淡入
             mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
-            // 强制半采样小数偏移并保持 rate == 1.0 验证三次插值精度
+            // 强制半采样小数偏移并保持 rate == 1.0 验证 8-tap Blackman-Sinc 精度
             let baseOffset = 520.5
             dsp.pointee.readPos = baseOffset
             dsp.pointee.forceReadOffsetForTest = true
             mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
 
-            var cubicMSE: Double = 0.0
+            var sincMSE: Double = 0.0
             var linearMSE: Double = 0.0
             for i in 0..<block {
                 let exactPos = baseOffset + Double(i)
                 let expected = sin(2.0 * .pi * freq * exactPos / sr)
-                let cubicErr = Double(out[i * 2]) - expected
-                cubicMSE += cubicErr * cubicErr
+                let sincErr = Double(out[i * 2]) - expected
+                sincMSE += sincErr * sincErr
 
                 let i0 = Int(floor(exactPos))
                 let frac = exactPos - Double(i0)
@@ -363,12 +363,176 @@ struct MonitorLuxCoreTests {
                 let linErr = lin - expected
                 linearMSE += linErr * linErr
             }
-            cubicMSE /= Double(block)
+            sincMSE /= Double(block)
             linearMSE /= Double(block)
 
             #expect(dsp.pointee.interpolatedBlocks > 0)
-            #expect(cubicMSE < linearMSE * 0.25)
+            #expect(sincMSE < linearMSE * 0.05)
         }
+
+        // 校验直流单位增益（归一化误差 < 1e-5）
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+        let dc = [Float](repeating: 0.75, count: 4096 * 2)
+        dc.withUnsafeBufferPointer { buf in
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, 4096)
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            dsp.pointee.readPos = 520.37
+            dsp.pointee.forceReadOffsetForTest = true
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            for i in 0..<(block * 2) {
+                #expect(fabsf(out[i] - 0.75) < 1e-5)
+            }
+        }
+    }
+
+    @Test("DSP 死区内精准整数着陆消除 47 Hz FM 抖动极限环并保持 6 kHz 严格无损")
+    func dspDeadbandExactIntegerLandingNoFlutter() {
+        let initialFracs: [Double] = [0.05, 0.37, 0.93]
+        let block = 512
+        let sr = 48_000.0
+        let totalFrames = 24_576
+        var input = [Float](repeating: 0, count: totalFrames * 2)
+        for i in 0..<totalFrames {
+            let v = Float(0.5 * sin(2.0 * .pi * 6_000.0 * Double(i) / sr))
+            input[i * 2] = v
+            input[i * 2 + 1] = -v
+        }
+
+        for initFrac in initialFracs {
+            let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+            defer { dsp.deallocate() }
+            mlx_bridge_dsp_init(dsp, sr)
+
+            var out = [Float](repeating: 0, count: block * 2)
+            input.withUnsafeBufferPointer { buf in
+                let initPush = 1536
+                mlx_bridge_dsp_push(dsp, buf.baseAddress!, UInt32(initPush))
+                var pushed = initPush
+
+                // 跳过淡入
+                mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+                pushed += block
+                mlx_bridge_dsp_push(dsp, buf.baseAddress! + (pushed - block) * 2, UInt32(block))
+
+                // 模拟带着小数相位重新进入死区
+                dsp.pointee.readPos = floor(dsp.pointee.readPos) + initFrac
+                dsp.pointee.smoothedFill = dsp.pointee.targetFill
+                dsp.pointee.isCorrectingDrift = false
+
+                var signFlips = 0
+                var prevSign = 0
+                var convergedAt = -1
+                for step in 1...8 {
+                    mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+                    let diff = dsp.pointee.lastRate - 1.0
+                    let sign = diff > 1e-12 ? 1 : (diff < -1e-12 ? -1 : 0)
+                    if sign != 0 && prevSign != 0 && sign != prevSign {
+                        signFlips += 1
+                    }
+                    if sign != 0 { prevSign = sign }
+
+                    let remFrac = dsp.pointee.readPos - floor(dsp.pointee.readPos)
+                    if remFrac == 0.0 && dsp.pointee.lastRate == 1.0 && convergedAt < 0 {
+                        convergedAt = step
+                    }
+                    mlx_bridge_dsp_push(dsp, buf.baseAddress! + pushed * 2, UInt32(block))
+                    pushed += block
+                }
+
+                #expect(convergedAt > 0 && convergedAt <= 6)
+                #expect(signFlips == 0)
+
+                // 收敛后连续渲染 32 块 6 kHz 信号，必须全程 1:1 位精确无损
+                let interpBefore = dsp.pointee.interpolatedBlocks
+                var maxErr: Float = 0.0
+                for _ in 0..<32 {
+                    let expectedIdx = Int(dsp.pointee.readPos)
+                    mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+                    for i in 0..<(block * 2) {
+                        let e = fabsf(out[i] - input[expectedIdx * 2 + i])
+                        if e > maxErr { maxErr = e }
+                    }
+                    if pushed + block <= totalFrames {
+                        mlx_bridge_dsp_push(dsp, buf.baseAddress! + pushed * 2, UInt32(block))
+                        pushed += block
+                    }
+                }
+                #expect(dsp.pointee.interpolatedBlocks == interpBefore)
+                #expect(maxErr == 0.0)
+            }
+        }
+    }
+
+    @Test("DSP 施密特触发迟滞死区在 600 秒 +50 ppm 时钟漂移下保持 >90% 位精确")
+    func dspHysteresisHighBitPerfectRatioUnderClockDrift() {
+        let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+        defer { dsp.deallocate() }
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+
+        let block = 512
+        let totalBlocks = 56_250 // 600 seconds @ 48 kHz
+        let silence = [Float](repeating: 0.125, count: 1600 * 2)
+        var out = [Float](repeating: 0, count: block * 2)
+        var fractionalAccum = 0.0
+        let driftPerBlock = Double(block) * 50e-6 // +50 ppm
+
+        silence.withUnsafeBufferPointer { buf in
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, 1536)
+            for _ in 0..<totalBlocks {
+                fractionalAccum += Double(block) + driftPerBlock
+                let pushFrames = Int(floor(fractionalAccum))
+                fractionalAccum -= Double(pushFrames)
+                if pushFrames > 0 {
+                    mlx_bridge_dsp_push(dsp, buf.baseAddress!, UInt32(pushFrames))
+                }
+                mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            }
+        }
+
+        let bp = Double(dsp.pointee.bitPerfectBlocks)
+        let interp = Double(dsp.pointee.interpolatedBlocks)
+        let total = bp + interp
+        let ratio = (total > 0) ? (bp / total) : 0.0
+
+        #expect(mlx_bridge_dsp_underrun_count(dsp) == 0)
+        #expect(ratio > 0.90)
+    }
+
+    @Test("DSP Blackman-Sinc 输出限幅消除满幅瞬态过冲削波")
+    func dspSincClampPreventsFullScaleTransientClipping() {
+        let dsp = UnsafeMutablePointer<MLXBridgeDSPState>.allocate(capacity: 1)
+        defer { dsp.deallocate() }
+        mlx_bridge_dsp_init(dsp, 48_000.0)
+
+        let block = 512
+        let totalFrames = 4096
+        var input = [Float](repeating: 0, count: totalFrames * 2)
+        for i in 0..<totalFrames {
+            // 经典满幅阶跃方波 (-0.99, -0.99, +0.99, +0.99)，未限幅的 Catmull-Rom 会过冲至 1.2375
+            let v: Float = ((i / 2) % 2 == 0) ? -0.99 : 0.99
+            input[i * 2] = v
+            input[i * 2 + 1] = v
+        }
+
+        var out = [Float](repeating: 0, count: block * 2)
+        input.withUnsafeBufferPointer { buf in
+            mlx_bridge_dsp_push(dsp, buf.baseAddress!, UInt32(totalFrames))
+            // 跳过淡入
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+            dsp.pointee.readPos = 520.5
+            dsp.pointee.forceReadOffsetForTest = true
+            mlx_bridge_dsp_render(dsp, &out, UInt32(block), false)
+        }
+
+        var maxAbs: Float = 0.0
+        var clipped = 0
+        for s in out {
+            let a = fabsf(s)
+            if a > maxAbs { maxAbs = a }
+            if a > 1.0 { clipped += 1 }
+        }
+        #expect(clipped == 0)
+        #expect(maxAbs <= 1.0)
     }
 
     @Test("DSP 欠载平滑淡出无咔哒跳变且准确统计欠载次数")

@@ -26,6 +26,7 @@ public enum VirtualAudioVolumeMode: String, CaseIterable, Identifiable, Sendable
 public struct VirtualAudioStatus: Equatable, Sendable {
     public let driverInstalled: Bool
     public let driverLoaded: Bool
+    public let needsDriverUpdate: Bool
     public let isBridging: Bool
     public let targetDisplayID: CGDirectDisplayID?
     public let targetDeviceName: String?
@@ -36,6 +37,7 @@ public struct VirtualAudioStatus: Equatable, Sendable {
     public init(
         driverInstalled: Bool,
         driverLoaded: Bool,
+        needsDriverUpdate: Bool = false,
         isBridging: Bool,
         targetDisplayID: CGDirectDisplayID?,
         targetDeviceName: String?,
@@ -45,6 +47,7 @@ public struct VirtualAudioStatus: Equatable, Sendable {
     ) {
         self.driverInstalled = driverInstalled
         self.driverLoaded = driverLoaded
+        self.needsDriverUpdate = needsDriverUpdate
         self.isBridging = isBridging
         self.targetDisplayID = targetDisplayID
         self.targetDeviceName = targetDeviceName
@@ -56,6 +59,7 @@ public struct VirtualAudioStatus: Equatable, Sendable {
     public static let inactive = VirtualAudioStatus(
         driverInstalled: false,
         driverLoaded: false,
+        needsDriverUpdate: false,
         isBridging: false,
         targetDisplayID: nil,
         targetDeviceName: nil,
@@ -125,8 +129,32 @@ public final class AudioProxyBridge: @unchecked Sendable {
         proxyDeviceID() != nil
     }
 
+    private static func readBundleVersion(at driverURL: URL) -> Int? {
+        let plistURL = driverURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+        if let s = plist["CFBundleVersion"] as? String {
+            return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let n = plist["CFBundleVersion"] as? NSNumber {
+            return n.intValue
+        }
+        return nil
+    }
+
+    public static func installedDriverBundleVersion() -> Int? {
+        readBundleVersion(at: URL(fileURLWithPath: driverInstallPath, isDirectory: true))
+    }
+
+    public static func bundledDriverBundleVersion() -> Int? {
+        guard let url = bundledDriverURL() else { return nil }
+        return readBundleVersion(at: url)
+    }
+
     /// 检查当前加载的驱动是否支持免麦克风权限的 'MLXP' 音频拉取协议（v2.1.1+）
-    public static func isDriverUpToDate() -> Bool {
+    public static func hasDriverProtocolSupport() -> Bool {
         guard let proxyID = proxyDeviceID() else { return false }
         var addr = AudioObjectPropertyAddress(
             mSelector: customPullSelector,
@@ -134,6 +162,16 @@ public final class AudioProxyBridge: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         return AudioObjectHasProperty(proxyID, &addr)
+    }
+
+    /// 检查驱动是否既支持 'MLXP' 协议，又与随包 CFBundleVersion 一致（未落后于 App 内置版本）
+    public static func isDriverUpToDate() -> Bool {
+        guard hasDriverProtocolSupport() else { return false }
+        if let installed = installedDriverBundleVersion(),
+           let bundled = bundledDriverBundleVersion() {
+            return installed >= bundled
+        }
+        return true
     }
 
     public static func bundledDriverURL() -> URL? {
@@ -161,10 +199,12 @@ public final class AudioProxyBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let installed = Self.isDriverInstalled()
-        let loaded = Self.isDriverUpToDate()
+        let loaded = Self.hasDriverProtocolSupport()
+        let needsUpdate = loaded && !Self.isDriverUpToDate()
         return VirtualAudioStatus(
             driverInstalled: installed,
             driverLoaded: loaded,
+            needsDriverUpdate: needsUpdate,
             isBridging: cBridge.map { mlx_audio_bridge_is_running($0) } ?? false,
             targetDisplayID: activeDisplayID,
             targetDeviceName: activePhysicalName.isEmpty ? nil : activePhysicalName,
@@ -183,7 +223,7 @@ public final class AudioProxyBridge: @unchecked Sendable {
     }
 
     private func reconcileSync(displays: [DisplayInfo], ddcPool: DDCChannelPool) {
-        guard let proxyID = Self.proxyDeviceID(), Self.isDriverUpToDate() else {
+        guard let proxyID = Self.proxyDeviceID(), Self.hasDriverProtocolSupport() else {
             // 若旧版驱动残留且系统正指向它，自动还原物理外接屏避免静音
             if let oldProxyID = Self.proxyDeviceID(),
                AudioOutputDetector.currentDefaultOutput()?.deviceID == oldProxyID {

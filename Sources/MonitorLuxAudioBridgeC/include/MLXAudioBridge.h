@@ -39,6 +39,7 @@ typedef struct MLXBridgeDSPState {
     uint32_t        bitPerfectBlocks;
     uint32_t        interpolatedBlocks;
     bool            primed;
+    bool            isCorrectingDrift;
     bool            forceReadOffsetForTest;
 } MLXBridgeDSPState;
 
@@ -88,8 +89,11 @@ uint64_t mlx_audio_bridge_underrun_count(MLXAudioBridge* _Nullable bridge);
 /// Number of cross-process 'MLXP' property pulls executed since start
 uint64_t mlx_audio_bridge_pull_ipc_count(MLXAudioBridge* _Nullable bridge);
 
-/// True when the physical AUHAL output unit is actively streaming (false when sleeping/silent)
+/// True when the physical output path (Direct HAL or AUHAL) is actively streaming (false when sleeping/silent)
 bool mlx_audio_bridge_is_playback_active(MLXAudioBridge* _Nullable bridge);
+
+/// True when the bridge bypassed AUHAL and is using direct AudioDeviceCreateIOProcID output
+bool mlx_audio_bridge_uses_direct_hal(MLXAudioBridge* _Nullable bridge);
 
 #ifdef __cplusplus
 }
